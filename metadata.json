@@ -1,0 +1,6 @@
+{
+  "name": "GstremerStudio",
+  "description": "Visual node-based GStreamer pipeline studio for multi-stream RTSP ingestion, YOLO object inference, OpenCV.js computer vision, and multi-sink streaming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
