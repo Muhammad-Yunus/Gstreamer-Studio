@@ -61,6 +61,24 @@
   </tr>
 </table>
 
+<br />
+
+<div align="center">
+
+### Watch Demo Video
+
+<a href="https://www.youtube.com/watch?v=0GJ8gCFMRsA" target="_blank" rel="noopener noreferrer">
+  <img src="https://img.youtube.com/vi/0GJ8gCFMRsA/maxresdefault.jpg" alt="GstremerStudio Demo Video on YouTube" width="760" />
+</a>
+
+<br />
+
+<a href="https://www.youtube.com/watch?v=0GJ8gCFMRsA" target="_blank" rel="noopener noreferrer">
+  <img src="https://img.shields.io/badge/Watch%20Demo%20on%20YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch Demo on YouTube" />
+</a>
+
+</div>
+
 ---
 
 ## Project Structure
