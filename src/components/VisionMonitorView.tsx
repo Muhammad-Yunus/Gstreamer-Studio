@@ -1,15 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Cpu, Eye, Radio, Trash2 } from 'lucide-react';
-import { processFrameWithOpenCv, type OpenCvOperation } from '../lib/opencvProcessor.ts';
+import {
+  drawBitmapWithOpenCv,
+  processFrameWithOpenCv,
+  type OpenCvOperation,
+} from '../lib/opencvProcessor.ts';
+import { subscribeLiveFrames, type DecodedLiveFrame } from '../lib/liveFrameBus.ts';
 import type { StreamIngestEvent } from '../types/pipeline.ts';
 
 interface VisionMonitorViewProps {
+  pipelineId: string | null;
   events: StreamIngestEvent[];
   onClearEvents: () => void;
   onNavigateToIngestApi: () => void;
 }
 
 export function VisionMonitorView({
+  pipelineId,
   events,
   onClearEvents,
   onNavigateToIngestApi,
@@ -17,11 +24,14 @@ export function VisionMonitorView({
   const [selectedStreamKey, setSelectedStreamKey] = useState<string>('');
   const [operation, setOperation] = useState<OpenCvOperation>('canny');
   const [kernelSize, setKernelSize] = useState<number>(5);
+  const [hasBinaryLive, setHasBinaryLive] = useState(false);
   const [cvStats, setCvStats] = useState<{ processingMs: number; edgeDensity: number }>({
     processingMs: 0,
     edgeDensity: 0,
   });
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latestFrameRef = useRef<DecodedLiveFrame | null>(null);
+  const lastHudRef = useRef<number>(0);
 
   const streamsByKey = useMemo(() => {
     const map = new Map<string, StreamIngestEvent>();
@@ -43,7 +53,48 @@ export function VisionMonitorView({
   }, [streamsByKey, selectedStreamKey]);
 
   useEffect(() => {
-    if (!canvasRef.current || !activeEvent?.framePreviewData) return;
+    if (!pipelineId) return;
+    let rafId = 0;
+    let dirty = false;
+
+    const paint = () => {
+      rafId = 0;
+      if (!dirty) return;
+      dirty = false;
+      const frame = latestFrameRef.current;
+      const canvas = canvasRef.current;
+      if (!frame || !canvas) return;
+      const res = drawBitmapWithOpenCv(
+        canvas,
+        frame.bitmap,
+        operation,
+        kernelSize,
+        frame.meta.detections
+      );
+      const now = performance.now();
+      if (now - lastHudRef.current >= 250) {
+        lastHudRef.current = now;
+        setCvStats({ processingMs: res.processingMs, edgeDensity: res.edgeDensity });
+      }
+    };
+
+    const unsub = subscribeLiveFrames(pipelineId, (frame) => {
+      latestFrameRef.current = frame;
+      dirty = true;
+      setHasBinaryLive(true);
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(paint);
+      }
+    });
+
+    return () => {
+      unsub();
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [pipelineId, hasBinaryLive, operation, kernelSize]);
+
+  useEffect(() => {
+    if (hasBinaryLive || !canvasRef.current || !activeEvent?.framePreviewData) return;
     void processFrameWithOpenCv(
       canvasRef.current,
       activeEvent.framePreviewData,
@@ -53,9 +104,9 @@ export function VisionMonitorView({
     ).then((res) => {
       setCvStats({ processingMs: res.processingMs, edgeDensity: res.edgeDensity });
     });
-  }, [activeEvent, operation, kernelSize]);
+  }, [hasBinaryLive, activeEvent, operation, kernelSize]);
 
-  if (events.length === 0) {
+  if (events.length === 0 && !hasBinaryLive) {
     return (
       <div className="flex-1 glass-panel rounded-[18px] p-8 flex flex-col items-center justify-center text-center">
         <div className="w-14 h-14 rounded-[16px] bg-white/[0.12] border border-white/[0.2] flex items-center justify-center mb-4">
@@ -170,7 +221,7 @@ export function VisionMonitorView({
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 flex-1">
           <div className="xl:col-span-2 flex flex-col gap-3">
             <div className="relative rounded-[14px] overflow-hidden border border-white/[0.2] bg-slate-950/90 aspect-video flex items-center justify-center">
-              {activeEvent?.framePreviewData ? (
+              {hasBinaryLive || activeEvent?.framePreviewData ? (
                 <canvas
                   ref={canvasRef}
                   width={640}
@@ -234,9 +285,22 @@ export function VisionMonitorView({
           </div>
 
           <div className="rounded-[14px] bg-white/[0.09] border border-white/[0.14] p-3.5 flex flex-col">
-            <div className="text-[10.5px] font-medium tracking-[0.08em] text-white/65 uppercase mb-2.5">
-              YOLO DETECTIONS ({activeEvent?.yoloDetections.length || 0})
+            <div className="flex items-center justify-between gap-2 mb-2.5">
+              <div className="text-[10.5px] font-medium tracking-[0.08em] text-white/65 uppercase">
+                YOLO DETECTIONS ({activeEvent?.yoloDetections.length || 0})
+              </div>
+              {activeEvent?.opencvMetrics?.yoloInferenceMs !== undefined &&
+                activeEvent.opencvMetrics.yoloInferenceMs > 0 && (
+                  <span className="text-[10.5px] font-mono-tech text-[#84d2ff]">
+                    ONNX · {activeEvent.opencvMetrics.yoloInferenceMs}ms
+                  </span>
+                )}
             </div>
+            {activeEvent?.opencvMetrics?.yoloModelName && (
+              <div className="text-[11px] font-mono-tech text-white/65 mb-2 truncate">
+                Model: {activeEvent.opencvMetrics.yoloModelName}
+              </div>
+            )}
             <div className="flex-1 overflow-y-auto glass-scroll space-y-2">
               {activeEvent?.yoloDetections.map((det, idx) => (
                 <div

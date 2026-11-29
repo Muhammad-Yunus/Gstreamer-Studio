@@ -2,7 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Lock, Unlock, X, Plus, MoreHorizontal, ZoomIn, ZoomOut, RotateCcw, MonitorPlay } from 'lucide-react';
 import { BlueGlassFolderIcon, IsometricNodeIcon } from './IsometricIcons.tsx';
 import { ALL_TEMPLATES } from '../lib/paletteTemplates.ts';
-import { processFrameWithOpenCv } from '../lib/opencvProcessor.ts';
+import {
+  drawBitmapWithOpenCv,
+  processFrameWithOpenCv,
+} from '../lib/opencvProcessor.ts';
+import { subscribeLiveFrames, type DecodedLiveFrame } from '../lib/liveFrameBus.ts';
 import { resolveSinkUpstreamEffects } from '../lib/pipelineGraph.ts';
 import type {
   NodePaletteTemplate,
@@ -13,6 +17,7 @@ import type {
 } from '../types/pipeline.ts';
 
 interface PipelineCanvasProps {
+  pipelineId: string | null;
   nodes: PipelineNode[];
   edges: PipelineEdge[];
   selectedNodeId: string | null;
@@ -38,24 +43,78 @@ function getNodeEstimatedHeight(node: PipelineNode, hasSinkPreview: boolean): nu
 }
 
 function SinkMiniPreview({
+  pipelineId,
   sinkNodeId,
   event,
   nodes,
   edges,
 }: {
+  pipelineId: string | null;
   sinkNodeId: string;
-  event: StreamIngestEvent;
+  event?: StreamIngestEvent;
   nodes: PipelineNode[];
   edges: PipelineEdge[];
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latestFrameRef = useRef<DecodedLiveFrame | null>(null);
+  const lastHudRef = useRef<number>(0);
+  const [hud, setHud] = useState<{ streamKey: string; fps: number } | null>(null);
   const effects = resolveSinkUpstreamEffects(sinkNodeId, nodes, edges);
-  const filteredDetections = effects.hasYolo
-    ? event.yoloDetections.filter((d) => d.confidence >= effects.yoloThreshold)
-    : [];
 
   useEffect(() => {
-    if (!canvasRef.current || !event.framePreviewData) return;
+    if (!pipelineId) return;
+    let rafId = 0;
+    let dirty = false;
+
+    const paint = () => {
+      rafId = 0;
+      if (!dirty) return;
+      dirty = false;
+      const frame = latestFrameRef.current;
+      const canvas = canvasRef.current;
+      if (!frame || !canvas) return;
+      const filteredDetections = effects.hasYolo
+        ? frame.meta.detections.filter((d) => d.confidence >= effects.yoloThreshold)
+        : [];
+      drawBitmapWithOpenCv(
+        canvas,
+        frame.bitmap,
+        effects.opencvOperation,
+        effects.kernelSize,
+        filteredDetections
+      );
+      const now = performance.now();
+      if (now - lastHudRef.current >= 400) {
+        lastHudRef.current = now;
+        setHud({ streamKey: frame.meta.streamKey, fps: frame.meta.fps });
+      }
+    };
+
+    const unsub = subscribeLiveFrames(pipelineId, (frame) => {
+      latestFrameRef.current = frame;
+      dirty = true;
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(paint);
+      }
+    });
+
+    return () => {
+      unsub();
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    pipelineId,
+    effects.opencvOperation,
+    effects.kernelSize,
+    effects.hasYolo,
+    effects.yoloThreshold,
+  ]);
+
+  useEffect(() => {
+    if (hud || !canvasRef.current || !event?.framePreviewData) return;
+    const filteredDetections = effects.hasYolo
+      ? event.yoloDetections.filter((d) => d.confidence >= effects.yoloThreshold)
+      : [];
     void processFrameWithOpenCv(
       canvasRef.current,
       event.framePreviewData,
@@ -64,26 +123,32 @@ function SinkMiniPreview({
       filteredDetections
     );
   }, [
-    event.id,
-    event.framePreviewData,
+    hud,
+    event?.id,
+    event?.framePreviewData,
+    event?.yoloDetections,
     effects.opencvOperation,
     effects.kernelSize,
     effects.hasYolo,
     effects.yoloThreshold,
   ]);
 
+  const labelStream = hud?.streamKey || event?.streamKey || 'gstreamer';
+  const labelFps = (hud?.fps ?? event?.fps ?? 0).toFixed(1);
+
   return (
     <div className="mt-2 rounded-[10px] overflow-hidden border border-white/20 bg-slate-950/90 relative">
-      <canvas ref={canvasRef} width={200} height={112} className="w-full h-[76px] object-cover block" />
+      <canvas ref={canvasRef} width={224} height={126} className="w-full h-[76px] object-cover block" />
       <div className="px-2 py-1 bg-black/55 flex items-center justify-between text-[10px] font-mono-tech text-white/85">
-        <span>{event.streamKey}</span>
-        <span>{event.fps.toFixed(1)} fps</span>
+        <span>{labelStream}</span>
+        <span>{labelFps} fps</span>
       </div>
     </div>
   );
 }
 
 export function PipelineCanvas({
+  pipelineId,
   nodes,
   edges,
   selectedNodeId,
@@ -209,7 +274,11 @@ export function PipelineCanvas({
   }
 
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-  const hasSinkPreview = Boolean(newestEvent?.framePreviewData);
+  const hasLiveFrameStream = Boolean(
+    newestEvent?.framePreviewData ||
+      Object.values(nodeStatuses).some((st) => st.state === 'streaming')
+  );
+  const hasSinkPreview = hasLiveFrameStream;
 
   function getDynamicSubtitle(node: PipelineNode): string {
     const runtime = nodeStatuses[node.id];
@@ -220,9 +289,10 @@ export function PipelineCanvas({
       return `${newestEvent.fps.toFixed(1)} fps · ${newestEvent.bitrateKbps.toLocaleString()} kbps`;
     }
     if (node.kind === 'yolo-inference' && newestEvent) {
-      const thresh = Number(node.config?.confidenceThreshold ?? 0.72);
+      const thresh = Number(node.config?.confidenceThreshold ?? 0.45);
       const filtered = newestEvent.yoloDetections.filter((d) => d.confidence >= thresh);
-      return `${filtered.length} obj ≥ ${thresh.toFixed(2)} · ${newestEvent.codec}`;
+      const ms = newestEvent.opencvMetrics?.yoloInferenceMs;
+      return `${filtered.length} obj ≥ ${thresh.toFixed(2)}${ms ? ` · ${ms}ms` : ''}`;
     }
     if (node.kind === 'opencv-filter' && newestEvent && newestEvent.opencvMetrics?.processingMs !== undefined) {
       return `${String(node.config?.operation || newestEvent.opencvMetrics.operation || 'canny')} · ${newestEvent.opencvMetrics.processingMs} ms`;
@@ -496,8 +566,9 @@ export function PipelineCanvas({
                   {/* Live Sink Output Preview & Debug Window Trigger strictly on Sink Nodes */}
                   {node.category === 'sinks' && (
                     <>
-                      {newestEvent?.framePreviewData && (
+                      {hasSinkPreview && (
                         <SinkMiniPreview
+                          pipelineId={pipelineId}
                           sinkNodeId={node.id}
                           event={newestEvent}
                           nodes={nodes}

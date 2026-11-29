@@ -1,9 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
 import http from 'http';
+import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { Server as SocketIOServer } from 'socket.io';
+import multer from 'multer';
 import { z } from 'zod';
 import { eq, and, desc, count } from 'drizzle-orm';
 import { db, ensureSchema } from './src/db/index.ts';
@@ -14,6 +17,7 @@ import {
   pipelineNodes,
   pipelineEdges,
   streamIngestEvents,
+  yoloModels,
 } from './src/db/schema.ts';
 import {
   hashPassword,
@@ -34,11 +38,29 @@ import {
   stopPipelineExecution,
   startSinkDebugFeed,
   stopSinkDebugFeed,
+  invalidatePipelineRunnerConfig,
 } from './server/pipelineRunner.ts';
 import { planPipelineNodesWithAi, mapKindMetadata } from './server/aiPipelineAssistant.ts';
+import {
+  ensureDefaultYoloModelSeeded,
+  listAccessibleYoloModels,
+  validateAndInspectYoloOnnx,
+  resolveSafeCustomModelPath,
+  isPathInsideModelsDir,
+  evictCachedSession,
+  runYoloInferenceOnJpeg,
+} from './server/yoloEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const onnxUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 150 * 1024 * 1024, // 150 MB max ONNX model
+    files: 1,
+  },
+});
 
 const PORT = Number(process.env.APP_PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -177,6 +199,7 @@ const ingestBatchSchema = z.object({
 
 async function startServer() {
   await ensureSchema();
+  await ensureDefaultYoloModelSeeded();
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
@@ -594,6 +617,7 @@ async function startServer() {
       }
     }
 
+    invalidatePipelineRunnerConfig(pipelineId);
     io.to(`pipeline:${pipelineId}`).emit('node:created', node);
     res.status(201).json({ node, edge: createdEdge });
   });
@@ -628,6 +652,7 @@ async function startServer() {
       return;
     }
 
+    invalidatePipelineRunnerConfig(pipelineId);
     io.to(`pipeline:${pipelineId}`).emit('node:updated', updated);
 
     if (
@@ -664,6 +689,7 @@ async function startServer() {
       return;
     }
 
+    invalidatePipelineRunnerConfig(pipelineId);
     io.to(`pipeline:${pipelineId}`).emit('node:deleted', { id: deleted.id, pipelineId });
     res.json({ deletedId: deleted.id });
   });
@@ -731,6 +757,7 @@ async function startServer() {
       })
       .returning();
 
+    invalidatePipelineRunnerConfig(pipelineId);
     io.to(`pipeline:${pipelineId}`).emit('edge:created', edge);
     res.status(201).json({ edge });
   });
@@ -758,6 +785,7 @@ async function startServer() {
       return;
     }
 
+    invalidatePipelineRunnerConfig(pipelineId);
     io.to(`pipeline:${pipelineId}`).emit('edge:deleted', { id: deleted.id, pipelineId });
     res.json({ deletedId: deleted.id });
   });
@@ -811,25 +839,91 @@ async function startServer() {
       const nodeById = new Map<string, (typeof existingNodes)[number]>(
         existingNodes.map((n) => [n.id, n])
       );
+      const removedEdgeIds = new Set<string>();
+      for (const rem of plan.edgesToRemove || []) {
+        const matching = existingEdges.filter(
+          (e) => e.sourceNodeId === rem.fromNodeId && e.targetNodeId === rem.toNodeId
+        );
+        for (const edgeRow of matching) {
+          await db
+            .delete(pipelineEdges)
+            .where(and(eq(pipelineEdges.id, edgeRow.id), eq(pipelineEdges.pipelineId, pipelineId)));
+          removedEdgeIds.add(edgeRow.id);
+          io.to(`pipeline:${pipelineId}`).emit('edge:deleted', { id: edgeRow.id, pipelineId });
+        }
+      }
+
+      const survivingExistingEdges = existingEdges.filter((e) => !removedEdgeIds.has(e.id));
+      const existingEdgeKeys = new Set<string>(
+        survivingExistingEdges.map((e) => `${e.sourceNodeId}->${e.targetNodeId}`)
+      );
       const createdNodes: Array<(typeof existingNodes)[number]> = [];
       const createdEdges: Array<(typeof existingEdges)[number]> = [];
       let prevCreatedId: string | null = null;
 
+      const addEdgeIfNew = async (sourceNodeId: string, targetNodeId: string) => {
+        if (!sourceNodeId || !targetNodeId || sourceNodeId === targetNodeId) return;
+        if (!nodeById.has(sourceNodeId) || !nodeById.has(targetNodeId)) return;
+        const key = `${sourceNodeId}->${targetNodeId}`;
+        if (existingEdgeKeys.has(key)) return;
+        const [edge] = await db
+          .insert(pipelineEdges)
+          .values({
+            pipelineId,
+            sourceNodeId,
+            targetNodeId,
+          })
+          .returning();
+        existingEdgeKeys.add(key);
+        createdEdges.push(edge);
+        io.to(`pipeline:${pipelineId}`).emit('edge:created', edge);
+      };
+
       for (let idx = 0; idx < plan.nodesToAdd.length; idx++) {
         const spec = plan.nodesToAdd[idx];
         const meta = mapKindMetadata(spec.kind);
-        const sourceParentId: string | null =
-          spec.chainFromPreviousAdded && prevCreatedId
-            ? prevCreatedId
-            : spec.connectFromNodeId || null;
+        const shouldChainFromPrev = Boolean(
+          prevCreatedId &&
+            (spec.chainFromPreviousAdded || (!spec.connectFromNodeId && meta.category !== 'sources'))
+        );
+        const sourceParentId: string | null = shouldChainFromPrev
+          ? prevCreatedId
+          : spec.connectFromNodeId || null;
         const parentNode = sourceParentId ? nodeById.get(sourceParentId) : undefined;
 
-        const baseX: number = parentNode
-          ? parentNode.x + ((idx % 2 === 0 ? 1 : -1) * 40)
+        const parentAlreadyHasChild = Boolean(
+          parentNode &&
+            [...existingEdgeKeys].some((k) => k.startsWith(`${parentNode.id}->`))
+        );
+
+        let baseX: number = parentNode
+          ? parentAlreadyHasChild
+            ? parentNode.x + 260
+            : parentNode.x + (idx % 2 === 0 ? 1 : -1) * 12
           : 240 + (idx % 2) * 180;
-        const baseY: number = parentNode
-          ? parentNode.y + 135
-          : (existingNodes.reduce((maxY, n) => Math.max(maxY, n.y), 40) + 135 + idx * 135);
+        let baseY: number = parentNode
+          ? parentNode.y + 150
+          : existingNodes.reduce((maxY, n) => Math.max(maxY, n.y), 40) + 155 + idx * 155;
+
+        // If splicing inline before an existing downstream node, shift downstream node down if too close
+        if (spec.connectToNodeId && nodeById.has(spec.connectToNodeId)) {
+          const downstream = nodeById.get(spec.connectToNodeId)!;
+          if (parentNode && downstream.y < baseY + 135) {
+            const shiftedY = Math.round(baseY + 145);
+            const [shifted] = await db
+              .update(pipelineNodes)
+              .set({ y: shiftedY, updatedAt: new Date() })
+              .where(and(eq(pipelineNodes.id, downstream.id), eq(pipelineNodes.pipelineId, pipelineId)))
+              .returning();
+            if (shifted) {
+              nodeById.set(shifted.id, shifted);
+              io.to(`pipeline:${pipelineId}`).emit('node:updated', shifted);
+            }
+          }
+          if (parentNode && !parentAlreadyHasChild) {
+            baseX = Math.round((parentNode.x + downstream.x) / 2);
+          }
+        }
 
         const config: Record<string, unknown> = {};
         if (spec.rtspUrl) config.rtspUrl = spec.rtspUrl;
@@ -838,6 +932,10 @@ async function startServer() {
         if (spec.opencvOperation) config.kernelSize = 5;
         if (spec.yoloThreshold !== undefined) config.confidenceThreshold = spec.yoloThreshold;
         if (spec.yoloModel) config.model = spec.yoloModel;
+        if (spec.kind === 'yolo-inference') {
+          if (config.confidenceThreshold === undefined) config.confidenceThreshold = 0.45;
+          if (!config.model) config.model = 'YOLOv8n Default (COCO 80)';
+        }
         if (spec.playlistPath) config.playlistPath = spec.playlistPath;
         if (spec.outputPath) config.outputPath = spec.outputPath;
         if (spec.kind === 'decodebin') config.nvdec = true;
@@ -866,43 +964,47 @@ async function startServer() {
         nodeById.set(createdNode.id, createdNode);
         io.to(`pipeline:${pipelineId}`).emit('node:created', createdNode);
 
-        if (sourceParentId && nodeById.has(sourceParentId)) {
-          const [edge] = await db
-            .insert(pipelineEdges)
-            .values({
-              pipelineId,
-              sourceNodeId: sourceParentId,
-              targetNodeId: createdNode.id,
-            })
-            .returning();
-          createdEdges.push(edge);
-          io.to(`pipeline:${pipelineId}`).emit('edge:created', edge);
+        if (sourceParentId) {
+          await addEdgeIfNew(sourceParentId, createdNode.id);
         }
 
-        if (spec.connectToNodeId && nodeById.has(spec.connectToNodeId)) {
-          const [edge] = await db
-            .insert(pipelineEdges)
-            .values({
-              pipelineId,
-              sourceNodeId: createdNode.id,
-              targetNodeId: spec.connectToNodeId,
-            })
-            .returning();
-          createdEdges.push(edge);
-          io.to(`pipeline:${pipelineId}`).emit('edge:created', edge);
+        if (spec.connectToNodeId) {
+          await addEdgeIfNew(createdNode.id, spec.connectToNodeId);
         }
 
         prevCreatedId = createdNode.id;
       }
 
-      const allNodes = [...existingNodes, ...createdNodes];
-      const allEdges = [...existingEdges, ...createdEdges];
+      for (const edgeSpec of plan.edgesToAdd || []) {
+        const srcId =
+          edgeSpec.fromNewIndex !== undefined
+            ? createdNodes[edgeSpec.fromNewIndex]?.id
+            : edgeSpec.fromNodeId;
+        const tgtId =
+          edgeSpec.toNewIndex !== undefined
+            ? createdNodes[edgeSpec.toNewIndex]?.id
+            : edgeSpec.toNodeId;
+        if (srcId && tgtId) {
+          await addEdgeIfNew(srcId, tgtId);
+        }
+      }
+
+      if (createdNodes.length > 0 || createdEdges.length > 0 || removedEdgeIds.size > 0) {
+        invalidatePipelineRunnerConfig(pipelineId);
+        if (owned.isRunning && createdNodes.some((n) => n.category === 'sources')) {
+          void startPipelineExecution(pipelineId, req.user!.id, io);
+        }
+      }
+
+      const allNodes = Array.from(nodeById.values());
+      const allEdges = [...survivingExistingEdges, ...createdEdges];
       const gstLaunchCommand = buildGstLaunchCommand(allNodes, allEdges);
 
       res.json({
         reply: plan.reply,
         createdNodes,
         createdEdges,
+        removedEdgeIds: Array.from(removedEdgeIds),
         gstLaunchCommand,
       });
     } catch (err) {
@@ -915,6 +1017,194 @@ async function startServer() {
           ? 429
           : 500;
       res.status(status).json({ error: message });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 2B. YOLO ONNX Models Registry & Custom Upload with Structure Validation
+  // ---------------------------------------------------------------------------
+  app.get('/api/yolo-models', requireUserAuth, async (req, res) => {
+    const models = await listAccessibleYoloModels(req.user!.id);
+    res.json({
+      models: models.map((m) => ({
+        id: m.id,
+        ownerId: m.ownerId,
+        name: m.name,
+        fileName: m.fileName,
+        isDefault: m.isDefault,
+        architecture: m.architecture,
+        inputName: m.inputName,
+        inputShape: m.inputShape,
+        inputWidth: m.inputWidth,
+        inputHeight: m.inputHeight,
+        outputName: m.outputName,
+        outputShape: m.outputShape,
+        outputLayout: m.outputLayout,
+        numClasses: m.numClasses,
+        classNames: m.classNames,
+        fileSizeBytes: m.fileSizeBytes,
+        createdAt: m.createdAt,
+      })),
+    });
+  });
+
+  app.post('/api/yolo-models/upload', requireUserAuth, (req, res) => {
+    onnxUpload.single('model')(req, res, async (uploadErr) => {
+      if (uploadErr) {
+        res.status(400).json({
+          error: uploadErr instanceof Error ? uploadErr.message : 'File upload error',
+        });
+        return;
+      }
+
+      if (!req.file) {
+        res.status(400).json({ error: 'File model .onnx wajib diupload (field "model").' });
+        return;
+      }
+
+      const origName = path.basename(req.file.originalname || 'custom-yolo.onnx');
+      if (!origName.toLowerCase().endsWith('.onnx')) {
+        res.status(400).json({ error: 'Format file harus .onnx (ONNX model).' });
+        return;
+      }
+
+      let customClasses: string[] | undefined;
+      const rawClassNames = typeof req.body?.classNames === 'string' ? req.body.classNames.trim() : '';
+      if (rawClassNames) {
+        if (rawClassNames.startsWith('[')) {
+          try {
+            const parsedArr = JSON.parse(rawClassNames);
+            if (Array.isArray(parsedArr)) {
+              customClasses = parsedArr.map((x) => String(x).trim()).filter(Boolean);
+            }
+          } catch {
+            res.status(400).json({ error: 'Format JSON classNames tidak valid.' });
+            return;
+          }
+        } else {
+          customClasses = rawClassNames
+            .split(/[,\n]+/)
+            .map((s: string) => s.trim())
+            .filter(Boolean);
+        }
+      }
+
+      const validation = await validateAndInspectYoloOnnx(req.file.buffer, customClasses);
+      if (!validation.valid || !validation.outputLayout) {
+        res.status(400).json({
+          error: validation.errors[0] || 'Struktur input/output model ONNX tidak valid untuk YOLO.',
+          validation,
+        });
+        return;
+      }
+
+      const modelId = crypto.randomUUID();
+      const safeStoragePath = resolveSafeCustomModelPath(`${modelId}.onnx`);
+      await fs.promises.writeFile(safeStoragePath, req.file.buffer);
+
+      const displayName =
+        typeof req.body?.name === 'string' && req.body.name.trim().length > 0
+          ? req.body.name.trim().slice(0, 80)
+          : origName.replace(/\.onnx$/i, '').slice(0, 80);
+
+      const [created] = await db
+        .insert(yoloModels)
+        .values({
+          id: modelId,
+          ownerId: req.user!.id,
+          name: displayName,
+          fileName: origName,
+          storagePath: safeStoragePath,
+          isDefault: false,
+          architecture: validation.architecture || 'YOLO ONNX',
+          inputName: validation.inputName || 'images',
+          inputShape: validation.inputShape || [1, 3, 640, 640],
+          inputWidth: validation.inputWidth || 640,
+          inputHeight: validation.inputHeight || 640,
+          outputName: validation.outputName || 'output0',
+          outputShape: validation.outputShape || [1, 84, 8400],
+          outputLayout: validation.outputLayout,
+          numClasses: validation.numClasses || 80,
+          classNames: validation.classNames || [],
+          fileSizeBytes: req.file.size,
+        })
+        .returning();
+
+      res.status(201).json({
+        model: {
+          id: created.id,
+          ownerId: created.ownerId,
+          name: created.name,
+          fileName: created.fileName,
+          isDefault: created.isDefault,
+          architecture: created.architecture,
+          inputName: created.inputName,
+          inputShape: created.inputShape,
+          inputWidth: created.inputWidth,
+          inputHeight: created.inputHeight,
+          outputName: created.outputName,
+          outputShape: created.outputShape,
+          outputLayout: created.outputLayout,
+          numClasses: created.numClasses,
+          classNames: created.classNames,
+          fileSizeBytes: created.fileSizeBytes,
+          createdAt: created.createdAt,
+        },
+        validation,
+      });
+    });
+  });
+
+  app.delete('/api/yolo-models/:id', requireUserAuth, async (req, res) => {
+    const [existing] = await db
+      .select()
+      .from(yoloModels)
+      .where(eq(yoloModels.id, req.params.id))
+      .limit(1);
+
+    if (!existing) {
+      res.status(404).json({ error: 'Model not found' });
+      return;
+    }
+    if (existing.isDefault) {
+      res.status(403).json({ error: 'Default platform YOLO model cannot be deleted' });
+      return;
+    }
+    if (existing.ownerId !== req.user!.id) {
+      res.status(403).json({ error: 'Not authorized to delete this model' });
+      return;
+    }
+
+    evictCachedSession(existing.id);
+    await db.delete(yoloModels).where(eq(yoloModels.id, existing.id));
+
+    if (isPathInsideModelsDir(existing.storagePath) && fs.existsSync(existing.storagePath)) {
+      await fs.promises.unlink(existing.storagePath).catch(() => {});
+    }
+
+    res.json({ deletedId: existing.id });
+  });
+
+  app.post('/api/yolo-models/infer', requireUserAuth, async (req, res) => {
+    const frameData = typeof req.body?.frameData === 'string' ? req.body.frameData : '';
+    const match = frameData.match(/^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) {
+      res.status(400).json({ error: 'Valid data:image/jpeg;base64 frameData is required' });
+      return;
+    }
+    const jpegBuf = Buffer.from(match[1], 'base64');
+    if (jpegBuf.length === 0 || jpegBuf.length > 4 * 1024 * 1024) {
+      res.status(400).json({ error: 'Frame image size invalid' });
+      return;
+    }
+    const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : null;
+    const threshold = Math.max(0.15, Math.min(0.95, Number(req.body?.threshold ?? 0.45)));
+    try {
+      const result = await runYoloInferenceOnJpeg(modelId, req.user!.id, jpegBuf, threshold);
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Inference failed';
+      res.status(500).json({ error: message });
     }
   });
 

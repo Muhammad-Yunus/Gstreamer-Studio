@@ -24,6 +24,11 @@ import { IngestApiView } from './components/IngestApiView.tsx';
 import { TopologyMatrixView } from './components/TopologyMatrixView.tsx';
 import { SinkDebugWindow } from './components/SinkDebugWindow.tsx';
 import { AiPipelineChat } from './components/AiPipelineChat.tsx';
+import {
+  clearLiveFrames,
+  publishLiveBinaryFrame,
+  type LiveBinaryFramePacket,
+} from './lib/liveFrameBus.ts';
 import type {
   ApiKeyRecord,
   NodePaletteTemplate,
@@ -35,6 +40,9 @@ import type {
   SinkDebugFrame,
   StreamIngestEvent,
   User,
+  YoloDetection,
+  YoloModelRecord,
+  YoloModelValidationResult,
 } from './types/pipeline.ts';
 
 type RailSection = 'studio' | 'topology' | 'vision' | 'ingest-api';
@@ -64,6 +72,7 @@ export default function App() {
   const [events, setEvents] = useState<StreamIngestEvent[]>([]);
   const [nodeStatuses, setNodeStatuses] = useState<Record<string, NodeRuntimeStatus>>({});
   const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>([]);
+  const [yoloModels, setYoloModels] = useState<YoloModelRecord[]>([]);
   const [socketConnected, setSocketConnected] = useState(false);
 
   // Dropdown & Responsive Drawer States
@@ -147,9 +156,10 @@ export default function App() {
     if (!user) return;
     let active = true;
     async function loadWorkspace() {
-      const [pRes, kRes] = await Promise.all([
+      const [pRes, kRes, mRes] = await Promise.all([
         authFetch('/api/pipelines'),
         authFetch('/api/api-keys'),
+        authFetch('/api/yolo-models'),
       ]);
       if (!active) return;
       if (pRes.ok) {
@@ -164,6 +174,10 @@ export default function App() {
       if (kRes.ok) {
         const kData = await kRes.json();
         setApiKeys(kData.apiKeys || []);
+      }
+      if (mRes.ok) {
+        const mData = await mRes.json();
+        setYoloModels(mData.models || []);
       }
     }
     void loadWorkspace();
@@ -241,8 +255,15 @@ export default function App() {
       }
     );
 
-    socket.on('pipeline:stopped', () => {
+    socket.on('pipeline:frame', (packet: LiveBinaryFramePacket) => {
+      publishLiveBinaryFrame(packet);
+    });
+
+    socket.on('pipeline:stopped', ({ pipelineId }: { pipelineId?: string } = {}) => {
       setNodeStatuses({});
+      if (pipelineId) {
+        clearLiveFrames(pipelineId);
+      }
     });
 
     socket.on('sink:debug-frame', (frame: SinkDebugFrame) => {
@@ -401,16 +422,19 @@ export default function App() {
         kind: parent.category === 'sources' ? 'yolo-inference' : 'rtsp-sink',
         category: parent.category === 'sources' ? 'processing' : 'sinks',
         title: parent.category === 'sources' ? 'YOLO v8 Inference' : 'RTSP Stream Sink',
-        subtitle: parent.category === 'sources' ? 'Person + Vehicle' : 'rtspclientsink · TCP',
+        subtitle: parent.category === 'sources' ? 'YOLOv8n COCO · 0.45' : 'rtspclientsink · TCP',
         instructions:
           parent.category === 'sources'
-            ? 'nvinfer config-file-path=yolov8s-rtsp.onnx threshold=0.72'
+            ? 'nvinfer config-file-path=yolov8n.onnx threshold=0.45 ! nvdsosd'
             : 'rtspclientsink location=rtsp://10.20.1.105:8554/live/out protocols=tcp',
         x: parent.x + 20,
         y: parent.y + 135,
         width: 224,
         variant: parent.category === 'sources' ? 'branch-card' : 'sink-card',
-        config: {},
+        config:
+          parent.category === 'sources'
+            ? { model: 'YOLOv8n Default (COCO 80)', confidenceThreshold: 0.45 }
+            : {},
         actions: [],
         connectFromNodeId: parent.id,
       }),
@@ -541,6 +565,78 @@ export default function App() {
     if (res.ok) setEvents([]);
   }
 
+  const handleUploadYoloModel = useCallback(
+    async (
+      file: File,
+      name: string,
+      classNames: string
+    ): Promise<{
+      ok: boolean;
+      model?: YoloModelRecord;
+      validation?: YoloModelValidationResult;
+      error?: string;
+    }> => {
+      const formData = new FormData();
+      formData.append('model', file);
+      if (name.trim()) formData.append('name', name.trim());
+      if (classNames.trim()) formData.append('classNames', classNames.trim());
+
+      const headers = new Headers();
+      headers.set('X-Requested-With', 'GstremerStudio');
+      if (tokenRef.current) {
+        headers.set('Authorization', `Bearer ${tokenRef.current}`);
+      }
+
+      const res = await fetch('/api/yolo-models/upload', {
+        method: 'POST',
+        headers,
+        body: formData,
+      });
+      const data = await res.json();
+      if (res.ok && data.model) {
+        setYoloModels((prev) => {
+          const filtered = prev.filter((m) => m.id !== data.model.id);
+          const defaults = filtered.filter((m) => m.isDefault);
+          const customs = filtered.filter((m) => !m.isDefault);
+          return [...defaults, data.model, ...customs];
+        });
+        return { ok: true, model: data.model, validation: data.validation };
+      }
+      return {
+        ok: false,
+        validation: data.validation,
+        error: data.error || 'Upload model gagal',
+      };
+    },
+    []
+  );
+
+  const handleDeleteYoloModel = useCallback(
+    async (modelId: string) => {
+      const res = await authFetch(`/api/yolo-models/${modelId}`, { method: 'DELETE' });
+      if (res.ok) {
+        setYoloModels((prev) => prev.filter((m) => m.id !== modelId));
+      }
+    },
+    [authFetch]
+  );
+
+  const handleInferYoloFrame = useCallback(
+    async (
+      frameData: string,
+      modelId: string | null,
+      threshold: number
+    ): Promise<{ detections: YoloDetection[]; inferenceMs: number } | null> => {
+      const res = await authFetch('/api/yolo-models/infer', {
+        method: 'POST',
+        body: JSON.stringify({ frameData, modelId, threshold }),
+      });
+      if (!res.ok) return null;
+      return res.json();
+    },
+    [authFetch]
+  );
+
   const handleSendAiMessage = useCallback(
     async (
       message: string,
@@ -559,6 +655,7 @@ export default function App() {
       }
       const createdNodes: PipelineNode[] = data.createdNodes || [];
       const createdEdges: PipelineEdge[] = data.createdEdges || [];
+      const removedEdgeIds = new Set<string>(data.removedEdgeIds || []);
       if (createdNodes.length > 0) {
         setNodes((prev) => {
           const existingIds = new Set(prev.map((n) => n.id));
@@ -566,10 +663,11 @@ export default function App() {
         });
         setSelectedNodeId(createdNodes[createdNodes.length - 1].id);
       }
-      if (createdEdges.length > 0) {
+      if (createdEdges.length > 0 || removedEdgeIds.size > 0) {
         setEdges((prev) => {
-          const existingIds = new Set(prev.map((e) => e.id));
-          return [...prev, ...createdEdges.filter((e) => !existingIds.has(e.id))];
+          const filtered = removedEdgeIds.size > 0 ? prev.filter((e) => !removedEdgeIds.has(e.id)) : prev;
+          const existingIds = new Set(filtered.map((e) => e.id));
+          return [...filtered, ...createdEdges.filter((e) => !existingIds.has(e.id))];
         });
       }
       if (data.gstLaunchCommand) {
@@ -798,6 +896,7 @@ export default function App() {
 
               <div className="relative flex-1 h-full flex overflow-hidden">
                 <PipelineCanvas
+                  pipelineId={activePipelineId}
                   nodes={nodes}
                   edges={edges}
                   selectedNodeId={selectedNodeId}
@@ -831,15 +930,19 @@ export default function App() {
               </div>
 
               <RightInspector
+                pipelineId={activePipelineId}
                 node={selectedNode}
                 allNodes={nodes}
                 edges={edges}
                 gstLaunchCommand={gstLaunchCommand}
                 latestEvent={events[0] || null}
                 nodeStatuses={nodeStatuses}
+                yoloModels={yoloModels}
                 onUpdateNode={(id, patch) => void handleUpdateNode(id, patch)}
                 onProbeRtsp={handleProbeRtsp}
                 onOpenSinkDebug={(nodeId) => setDebugSinkNodeId(nodeId)}
+                onUploadYoloModel={handleUploadYoloModel}
+                onDeleteYoloModel={handleDeleteYoloModel}
                 className="hidden lg:flex w-[292px] xl:w-[314px] shrink-0"
               />
             </>
@@ -861,6 +964,7 @@ export default function App() {
 
           {activeSection === 'vision' && (
             <VisionMonitorView
+              pipelineId={activePipelineId}
               events={events}
               onClearEvents={() => void handleClearEvents()}
               onNavigateToIngestApi={() => setActiveSection('ingest-api')}
@@ -947,18 +1051,22 @@ export default function App() {
                 </button>
               </div>
               <RightInspector
+                pipelineId={activePipelineId}
                 node={selectedNode}
                 allNodes={nodes}
                 edges={edges}
                 gstLaunchCommand={gstLaunchCommand}
                 latestEvent={events[0] || null}
                 nodeStatuses={nodeStatuses}
+                yoloModels={yoloModels}
                 onUpdateNode={(id, patch) => void handleUpdateNode(id, patch)}
                 onProbeRtsp={handleProbeRtsp}
                 onOpenSinkDebug={(nodeId) => {
                   setMobileInspectorOpen(false);
                   setDebugSinkNodeId(nodeId);
                 }}
+                onUploadYoloModel={handleUploadYoloModel}
+                onDeleteYoloModel={handleDeleteYoloModel}
                 className="flex-1"
               />
             </div>
@@ -980,6 +1088,7 @@ export default function App() {
             onEnsurePipelineRunning={handleEnsurePipelineRunning}
             onStartDebugFeed={handleStartDebugFeed}
             onStopDebugFeed={handleStopDebugFeed}
+            onInferFrame={handleInferYoloFrame}
             onClose={() => {
               void handleStopDebugFeed();
               setDebugSinkNodeId(null);

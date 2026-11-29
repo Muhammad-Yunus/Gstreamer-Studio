@@ -88,13 +88,13 @@ export const PALETTE_CATEGORIES: Array<{
         category: 'processing',
         label: 'YOLO Inference',
         defaultTitle: 'YOLO v8 Inference',
-        defaultSubtitle: 'Person + Vehicle · 0.72',
-        defaultInstructions: 'nvinfer config-file-path=yolov8s-rtsp.onnx threshold=0.72 ! nvdsosd',
+        defaultSubtitle: 'YOLOv8n COCO · 0.45',
+        defaultInstructions: 'nvinfer config-file-path=yolov8n.onnx threshold=0.45 ! nvdsosd',
         variant: 'branch-card',
         defaultConfig: {
-          model: 'yolov8s-rtsp.onnx',
-          confidenceThreshold: 0.72,
-          classes: ['person', 'forklift', 'truck'],
+          model: 'YOLOv8n Default (COCO 80)',
+          confidenceThreshold: 0.45,
+          classes: ['person', 'car', 'bottle', 'chair'],
         },
         defaultActions: [
           {

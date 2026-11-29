@@ -148,7 +148,7 @@ export function AiPipelineChat({
       {/* Messages */}
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto glass-scroll p-3 space-y-2.5 min-h-[210px] max-h-[320px]"
+        className="flex-1 overflow-y-auto overflow-x-hidden glass-scroll p-3 space-y-2.5 min-h-[210px] max-h-[320px]"
       >
         {messages.length === 0 ? (
           <div className="space-y-2.5 py-1">
@@ -162,7 +162,7 @@ export function AiPipelineChat({
                   type="button"
                   onClick={() => void submitPrompt(p)}
                   disabled={sending || !pipelineId}
-                  className="w-full text-left rounded-[10px] bg-white/[0.09] hover:bg-white/[0.16] border border-white/[0.14] px-2.5 py-2 text-[11px] text-white/90 transition-colors cursor-pointer"
+                  className="w-full text-left rounded-[10px] bg-white/[0.09] hover:bg-white/[0.16] border border-white/[0.14] px-2.5 py-2 text-[11px] text-white/90 transition-colors cursor-pointer break-words [overflow-wrap:anywhere]"
                 >
                   {p}
                 </button>
@@ -173,10 +173,10 @@ export function AiPipelineChat({
           messages.map((msg) => (
             <div
               key={msg.id}
-              className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+              className={`flex flex-col min-w-0 w-full ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
             >
               <div
-                className={`max-w-[90%] rounded-[12px] px-3 py-2 text-[12px] leading-relaxed ${
+                className={`max-w-[90%] min-w-0 rounded-[12px] px-3 py-2 text-[12px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] ${
                   msg.role === 'user'
                     ? 'bg-[#60b0fb]/30 border border-[#67c3ff]/45 text-white'
                     : msg.error
@@ -216,15 +216,21 @@ export function AiPipelineChat({
       {/* Composer */}
       <form
         onSubmit={handleFormSubmit}
-        className="p-2.5 border-t border-white/[0.14] bg-black/20 flex items-center gap-2 shrink-0"
+        className="p-2.5 border-t border-white/[0.14] bg-black/20 flex items-end gap-2 shrink-0"
       >
-        <input
-          type="text"
+        <textarea
+          rows={2}
           value={input}
           onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault();
+              void submitPrompt(input);
+            }
+          }}
           disabled={sending || !pipelineId}
           placeholder="Contoh: Tambah YOLO + OpenCV canny..."
-          className="flex-1 rounded-[10px] bg-white/[0.12] border border-white/[0.16] px-3 py-1.5 text-[12px] text-white placeholder:text-white/45 focus:outline-none focus:border-[#67c3ff]"
+          className="flex-1 min-w-0 rounded-[10px] bg-white/[0.12] border border-white/[0.16] px-3 py-1.5 text-[12px] leading-snug text-white placeholder:text-white/45 focus:outline-none focus:border-[#67c3ff] resize-none break-words [overflow-wrap:anywhere] glass-scroll"
         />
         <button
           type="submit"

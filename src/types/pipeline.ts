@@ -64,6 +64,8 @@ export interface OpencvMetrics {
   kernelSize?: number;
   roiCount?: number;
   processingMs?: number;
+  yoloModelName?: string;
+  yoloInferenceMs?: number;
 }
 
 export interface StreamIngestEvent {
@@ -138,6 +140,7 @@ export interface NodeRuntimeStatus {
     resolution?: string;
     framesProcessed?: number;
     detectionsCount?: number;
+    inferenceMs?: number;
   };
 }
 
@@ -150,6 +153,43 @@ export interface SinkDebugFrame {
   frameHeight: number;
   codec: string;
   framePreviewData: string;
+}
+
+export interface YoloModelRecord {
+  id: string;
+  ownerId: string | null;
+  name: string;
+  fileName: string;
+  isDefault: boolean;
+  architecture: string;
+  inputName: string;
+  inputShape: Array<number | string>;
+  inputWidth: number;
+  inputHeight: number;
+  outputName: string;
+  outputShape: Array<number | string>;
+  outputLayout: string;
+  numClasses: number;
+  classNames: string[];
+  fileSizeBytes: number;
+  createdAt: string;
+}
+
+export interface YoloModelValidationResult {
+  valid: boolean;
+  architecture?: string;
+  inputName?: string;
+  inputShape?: Array<number | string>;
+  inputType?: string;
+  inputWidth?: number;
+  inputHeight?: number;
+  outputName?: string;
+  outputShape?: Array<number | string>;
+  outputType?: string;
+  outputLayout?: string;
+  numClasses?: number;
+  classNames?: string[];
+  errors: string[];
 }
 
 

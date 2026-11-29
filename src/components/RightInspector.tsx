@@ -1,7 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Trash2, Copy, Check, Terminal, Radio, Activity, MonitorPlay } from 'lucide-react';
+import {
+  Plus,
+  Trash2,
+  Copy,
+  Check,
+  Terminal,
+  Radio,
+  Activity,
+  MonitorPlay,
+  Upload,
+  CheckCircle2,
+  AlertTriangle,
+  Cpu,
+} from 'lucide-react';
 import { IsometricNodeIcon, SixDotGrip } from './IsometricIcons.tsx';
-import { processFrameWithOpenCv, type OpenCvOperation } from '../lib/opencvProcessor.ts';
+import {
+  drawBitmapWithOpenCv,
+  processFrameWithOpenCv,
+  type OpenCvOperation,
+} from '../lib/opencvProcessor.ts';
+import { subscribeLiveFrames, type DecodedLiveFrame } from '../lib/liveFrameBus.ts';
 import { resolveSinkUpstreamEffects } from '../lib/pipelineGraph.ts';
 import type {
   NodeRuntimeStatus,
@@ -10,31 +28,50 @@ import type {
   PipelineNodeAction,
   RtspProbeResult,
   StreamIngestEvent,
+  YoloModelRecord,
+  YoloModelValidationResult,
 } from '../types/pipeline.ts';
 
 interface RightInspectorProps {
+  pipelineId: string | null;
   node: PipelineNode | null;
   allNodes: PipelineNode[];
   edges: PipelineEdge[];
   gstLaunchCommand: string;
   latestEvent: StreamIngestEvent | null;
   nodeStatuses: Record<string, NodeRuntimeStatus>;
+  yoloModels: YoloModelRecord[];
   onUpdateNode: (nodeId: string, patch: Partial<PipelineNode>) => void;
   onProbeRtsp: (rtspUrl: string) => Promise<RtspProbeResult | null>;
   onOpenSinkDebug: (nodeId: string) => void;
+  onUploadYoloModel: (
+    file: File,
+    name: string,
+    classNames: string
+  ) => Promise<{
+    ok: boolean;
+    model?: YoloModelRecord;
+    validation?: YoloModelValidationResult;
+    error?: string;
+  }>;
+  onDeleteYoloModel: (modelId: string) => Promise<void>;
   className?: string;
 }
 
 export function RightInspector({
+  pipelineId,
   node,
   allNodes,
   edges,
   gstLaunchCommand,
   latestEvent,
   nodeStatuses,
+  yoloModels,
   onUpdateNode,
   onProbeRtsp,
   onOpenSinkDebug,
+  onUploadYoloModel,
+  onDeleteYoloModel,
   className = '',
 }: RightInspectorProps) {
   const [title, setTitle] = useState('');
@@ -48,7 +85,25 @@ export function RightInspector({
   const [probing, setProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<RtspProbeResult | null>(null);
 
+  // Custom YOLO ONNX model upload state
+  const onnxFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [showUploadForm, setShowUploadForm] = useState(false);
+  const [uploadName, setUploadName] = useState('');
+  const [uploadClasses, setUploadClasses] = useState('');
+  const [selectedOnnxFile, setSelectedOnnxFile] = useState<File | null>(null);
+  const [uploadingModel, setUploadingModel] = useState(false);
+  const [uploadFeedback, setUploadFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    validation?: YoloModelValidationResult;
+  } | null>(null);
+
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latestLiveRef = useRef<DecodedLiveFrame | null>(null);
+  const lastInspectorHudRef = useRef<number>(0);
+  const [hasBinaryLive, setHasBinaryLive] = useState(false);
+  const [liveDetectionsCount, setLiveDetectionsCount] = useState(0);
+  const [liveStreamMeta, setLiveStreamMeta] = useState<{ streamKey: string; codec: string } | null>(null);
   const [cvStats, setCvStats] = useState<{ processingMs: number; edgeDensity: number } | null>(null);
 
   useEffect(() => {
@@ -75,9 +130,81 @@ export function RightInspector({
     [node, allNodes, edges]
   );
 
-  // Run live OpenCV.js + YOLO OSD canvas processing for OpenCV, YOLO, AND connected Sink nodes
+  // High-FPS binary GStreamer frame rendering for OpenCV, YOLO, AND connected Sink nodes
   useEffect(() => {
-    if (!node || !previewCanvasRef.current || !latestEvent?.framePreviewData) return;
+    if (!pipelineId || !node) return;
+    const isVisualStage =
+      node.kind === 'opencv-filter' ||
+      node.kind === 'yolo-inference' ||
+      node.category === 'sinks';
+    if (!isVisualStage) return;
+
+    let rafId = 0;
+    let dirty = false;
+
+    const paint = () => {
+      rafId = 0;
+      if (!dirty) return;
+      dirty = false;
+      const frame = latestLiveRef.current;
+      const canvas = previewCanvasRef.current;
+      if (!frame || !canvas) return;
+
+      let op: OpenCvOperation = 'yolo-osd';
+      let kernel = 5;
+      let filteredDetections = frame.meta.detections;
+
+      if (node.kind === 'opencv-filter') {
+        op = (node.config?.operation as OpenCvOperation) || 'canny';
+        kernel = Number(node.config?.kernelSize ?? 5);
+        filteredDetections = [];
+      } else if (node.kind === 'yolo-inference') {
+        const thresh = Number(node.config?.confidenceThreshold ?? 0.45);
+        filteredDetections = frame.meta.detections.filter((d) => d.confidence >= thresh);
+      } else if (node.category === 'sinks' && sinkEffects) {
+        op = sinkEffects.opencvOperation;
+        kernel = sinkEffects.kernelSize;
+        filteredDetections = sinkEffects.hasYolo
+          ? frame.meta.detections.filter((d) => d.confidence >= sinkEffects.yoloThreshold)
+          : [];
+      }
+
+      const res = drawBitmapWithOpenCv(canvas, frame.bitmap, op, kernel, filteredDetections);
+      const now = performance.now();
+      if (now - lastInspectorHudRef.current >= 300) {
+        lastInspectorHudRef.current = now;
+        setCvStats({ processingMs: res.processingMs, edgeDensity: res.edgeDensity });
+        setLiveDetectionsCount(filteredDetections.length);
+        setLiveStreamMeta({ streamKey: frame.meta.streamKey, codec: frame.meta.codec });
+      }
+    };
+
+    const unsub = subscribeLiveFrames(pipelineId, (frame) => {
+      latestLiveRef.current = frame;
+      dirty = true;
+      setHasBinaryLive(true);
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(paint);
+      }
+    });
+
+    return () => {
+      unsub();
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    pipelineId,
+    hasBinaryLive,
+    node?.id,
+    node?.kind,
+    node?.category,
+    node?.config,
+    sinkEffects,
+  ]);
+
+  // Fallback for REST-ingested base64 events when no live binary GStreamer frame is active
+  useEffect(() => {
+    if (hasBinaryLive || !node || !previewCanvasRef.current || !latestEvent?.framePreviewData) return;
     const isVisualStage =
       node.kind === 'opencv-filter' ||
       node.kind === 'yolo-inference' ||
@@ -93,7 +220,7 @@ export function RightInspector({
       kernel = Number(node.config?.kernelSize ?? 5);
       filteredDetections = [];
     } else if (node.kind === 'yolo-inference') {
-      const thresh = Number(node.config?.confidenceThreshold ?? 0.72);
+      const thresh = Number(node.config?.confidenceThreshold ?? 0.45);
       filteredDetections = latestEvent.yoloDetections.filter((d) => d.confidence >= thresh);
     } else if (node.category === 'sinks' && sinkEffects) {
       op = sinkEffects.opencvOperation;
@@ -113,6 +240,7 @@ export function RightInspector({
       setCvStats({ processingMs: res.processingMs, edgeDensity: res.edgeDensity });
     });
   }, [
+    hasBinaryLive,
     node?.id,
     node?.kind,
     node?.category,
@@ -261,7 +389,7 @@ export function RightInspector({
             </button>
           </div>
 
-          {latestEvent?.framePreviewData ? (
+          {hasBinaryLive || latestEvent?.framePreviewData ? (
             <>
               <canvas
                 ref={previewCanvasRef}
@@ -272,7 +400,9 @@ export function RightInspector({
               <div className="grid grid-cols-2 gap-2 text-[11px] font-mono-tech text-white/80">
                 <div className="rounded-[8px] bg-white/[0.08] px-2.5 py-1.5">
                   <div className="text-white/55 text-[10px]">SOURCE STREAM</div>
-                  <div className="truncate text-white">{latestEvent.streamKey}</div>
+                  <div className="truncate text-white">
+                    {liveStreamMeta?.streamKey || latestEvent?.streamKey || 'gstreamer'}
+                  </div>
                 </div>
                 <div className="rounded-[8px] bg-white/[0.08] px-2.5 py-1.5">
                   <div className="text-white/55 text-[10px]">
@@ -280,8 +410,8 @@ export function RightInspector({
                   </div>
                   <div className="truncate text-[#9ce0ff]">
                     {sinkEffects?.hasOpencv || sinkEffects?.hasYolo
-                      ? `${sinkEffects.hasYolo ? `${latestEvent.yoloDetections.length} obj` : 'No YOLO'} · ${cvStats?.processingMs ?? 0}ms`
-                      : `Passthrough (${latestEvent.codec})`}
+                      ? `${sinkEffects.hasYolo ? `${hasBinaryLive ? liveDetectionsCount : latestEvent?.yoloDetections.length ?? 0} obj` : 'No YOLO'} · ${cvStats?.processingMs ?? 0}ms`
+                      : `Passthrough (${liveStreamMeta?.codec || latestEvent?.codec || 'H.264'})`}
                   </div>
                 </div>
               </div>
@@ -450,25 +580,251 @@ export function RightInspector({
           </div>
         )}
 
-        {node.kind === 'yolo-inference' && (
-          <div className="space-y-2 pt-1">
-            <div className="flex items-center justify-between text-[11.5px] text-white/80">
-              <span>Confidence Threshold</span>
-              <span className="font-mono-tech tabular-nums">
-                {Number(node.config?.confidenceThreshold ?? 0.72).toFixed(2)}
-              </span>
+        {node.kind === 'yolo-inference' && (() => {
+          const thresh = Number(node.config?.confidenceThreshold ?? 0.45);
+          const configuredId = node.config?.modelId ? String(node.config.modelId) : '';
+          const activeModel =
+            yoloModels.find((m) => m.id === configuredId) ||
+            yoloModels.find((m) => m.isDefault) ||
+            yoloModels[0] ||
+            null;
+          const liveDetections = (latestEvent?.yoloDetections || []).filter(
+            (d) => d.confidence >= thresh
+          );
+          const yoloMs = latestEvent?.opencvMetrics?.yoloInferenceMs;
+
+          async function handleSubmitUpload(e: React.FormEvent) {
+            e.preventDefault();
+            if (!node || !selectedOnnxFile) return;
+            setUploadingModel(true);
+            setUploadFeedback(null);
+            try {
+              const res = await onUploadYoloModel(selectedOnnxFile, uploadName, uploadClasses);
+              if (res.ok && res.model) {
+                setUploadFeedback({
+                  ok: true,
+                  message: `Model "${res.model.name}" tervalidasi & aktif (${res.model.architecture}).`,
+                  validation: res.validation,
+                });
+                onUpdateNode(node.id, {
+                  subtitle: `${res.model.name} · ≥${thresh.toFixed(2)}`,
+                  instructions: `nvinfer config-file-path=${res.model.fileName} threshold=${thresh.toFixed(2)} ! nvdsosd`,
+                  config: {
+                    ...(node.config || {}),
+                    modelId: res.model.id,
+                    model: res.model.name,
+                  },
+                });
+                setSelectedOnnxFile(null);
+                setUploadName('');
+                setUploadClasses('');
+                if (onnxFileInputRef.current) onnxFileInputRef.current.value = '';
+              } else {
+                setUploadFeedback({
+                  ok: false,
+                  message: res.error || 'Validasi struktur ONNX gagal.',
+                  validation: res.validation,
+                });
+              }
+            } finally {
+              setUploadingModel(false);
+            }
+          }
+
+          return (
+            <div className="space-y-2.5 pt-1">
+              {/* Engine & Model Selector */}
+              <div className="rounded-[12px] bg-black/25 border border-white/[0.14] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-semibold tracking-[0.07em] text-[#8fd4ff] uppercase flex items-center gap-1.5">
+                    <Cpu className="w-3.5 h-3.5" />
+                    <span>ONNX Runtime Model</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowUploadForm((v) => !v);
+                      setUploadFeedback(null);
+                    }}
+                    className="rounded-[7px] bg-white/[0.12] hover:bg-white/[0.2] border border-white/[0.15] px-2 py-0.5 text-[10.5px] text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <Upload className="w-3 h-3 text-[#8fd4ff]" />
+                    <span>{showUploadForm ? 'Tutup' : 'Upload .onnx'}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={activeModel?.id || ''}
+                    onChange={(e) => {
+                      const picked = yoloModels.find((m) => m.id === e.target.value);
+                      if (!picked) return;
+                      onUpdateNode(node.id, {
+                        subtitle: `${picked.name} · ≥${thresh.toFixed(2)}`,
+                        instructions: `nvinfer config-file-path=${picked.fileName} threshold=${thresh.toFixed(2)} ! nvdsosd`,
+                        config: {
+                          ...(node.config || {}),
+                          modelId: picked.id,
+                          model: picked.name,
+                        },
+                      });
+                    }}
+                    className="flex-1 min-w-0 rounded-[9px] bg-slate-900/80 border border-white/[0.16] px-2.5 py-1.5 text-[11.5px] text-white focus:outline-none focus:border-[#67c3ff]"
+                  >
+                    {yoloModels.length === 0 && (
+                      <option value="">YOLOv8n Default (COCO 80)</option>
+                    )}
+                    {yoloModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.isDefault ? `${m.name} [Default]` : `${m.name} (${m.numClasses} cls)`}
+                      </option>
+                    ))}
+                  </select>
+                  {activeModel && !activeModel.isDefault && (
+                    <button
+                      type="button"
+                      title="Delete custom model"
+                      onClick={() => {
+                        const def = yoloModels.find((m) => m.isDefault);
+                        void onDeleteYoloModel(activeModel.id).then(() => {
+                          if (def) {
+                            onUpdateNode(node.id, {
+                              config: { ...(node.config || {}), modelId: def.id, model: def.name },
+                            });
+                          }
+                        });
+                      }}
+                      className="p-1.5 rounded-[9px] bg-white/[0.1] hover:bg-rose-500/30 text-white/75 hover:text-rose-200 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {activeModel && (
+                  <div className="rounded-[9px] bg-white/[0.06] border border-white/[0.1] p-2 text-[10.5px] font-mono-tech space-y-0.5 text-white/80">
+                    <div className="text-[#9ce0ff] font-medium truncate">{activeModel.architecture}</div>
+                    <div className="truncate">
+                      IN: {activeModel.inputName} [{activeModel.inputShape.join('×')}]
+                    </div>
+                    <div className="truncate">
+                      OUT: {activeModel.outputName} [{activeModel.outputShape.join('×')}] ({activeModel.outputLayout})
+                    </div>
+                  </div>
+                )}
+
+                {/* Custom ONNX Model Upload Form */}
+                {showUploadForm && (
+                  <form onSubmit={handleSubmitUpload} className="pt-2 border-t border-white/[0.12] space-y-2">
+                    <input
+                      ref={onnxFileInputRef}
+                      type="file"
+                      accept=".onnx"
+                      onChange={(e) => setSelectedOnnxFile(e.target.files?.[0] || null)}
+                      className="w-full text-[11px] text-white/80 file:mr-2 file:py-1 file:px-2.5 file:rounded-[7px] file:border-0 file:text-[11px] file:font-semibold file:bg-[#60b0fb] file:text-slate-950 hover:file:bg-[#4da3f5] cursor-pointer"
+                    />
+                    <input
+                      type="text"
+                      value={uploadName}
+                      onChange={(e) => setUploadName(e.target.value)}
+                      placeholder="Nama model (opsional, mis. Helmet YOLOv8)"
+                      className="w-full rounded-[8px] bg-white/[0.1] border border-white/[0.14] px-2.5 py-1.5 text-[11.5px] text-white placeholder:text-white/45 focus:outline-none focus:border-[#67c3ff]"
+                    />
+                    <input
+                      type="text"
+                      value={uploadClasses}
+                      onChange={(e) => setUploadClasses(e.target.value)}
+                      placeholder="Class labels (opsional, pisah koma: person, helmet)"
+                      className="w-full rounded-[8px] bg-white/[0.1] border border-white/[0.14] px-2.5 py-1.5 text-[11.5px] text-white placeholder:text-white/45 focus:outline-none focus:border-[#67c3ff]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!selectedOnnxFile || uploadingModel}
+                      className="w-full rounded-[9px] bg-[#60b0fb] hover:bg-[#4da3f5] disabled:opacity-45 text-slate-950 font-semibold text-[11.5px] py-1.5 cursor-pointer transition-colors"
+                    >
+                      {uploadingModel ? 'Memvalidasi Struktur Input/Output...' : 'Validasi & Upload Model ONNX'}
+                    </button>
+                  </form>
+                )}
+
+                {uploadFeedback && (
+                  <div
+                    className={`rounded-[9px] p-2 text-[11px] space-y-1 border ${
+                      uploadFeedback.ok
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-100'
+                        : 'bg-rose-500/15 border-rose-400/40 text-rose-100'
+                    }`}
+                  >
+                    <div className="flex items-start gap-1.5 font-medium">
+                      {uploadFeedback.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-300" />
+                      ) : (
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-300" />
+                      )}
+                      <span>{uploadFeedback.message}</span>
+                    </div>
+                    {uploadFeedback.validation && !uploadFeedback.ok && uploadFeedback.validation.errors.length > 1 && (
+                      <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] text-rose-200/90">
+                        {uploadFeedback.validation.errors.slice(1).map((err, i) => (
+                          <li key={i}>{err}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {uploadFeedback.validation?.inputShape && (
+                      <div className="font-mono-tech text-[10px] opacity-85">
+                        Detected IN [{uploadFeedback.validation.inputShape.join('×')}]
+                        {uploadFeedback.validation.outputShape
+                          ? ` → OUT [${uploadFeedback.validation.outputShape.join('×')}]`
+                          : ''}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Confidence Threshold */}
+              <div className="flex items-center justify-between text-[11.5px] text-white/80">
+                <span>Confidence Threshold</span>
+                <span className="font-mono-tech tabular-nums">{thresh.toFixed(2)}</span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={0.95}
+                step={0.01}
+                value={thresh}
+                onChange={(e) => updateConfig('confidenceThreshold', Number(e.target.value))}
+                className="w-full accent-[#67c3ff] cursor-pointer"
+              />
+
+              {/* Live Detection Readout */}
+              <div className="rounded-[10px] bg-black/20 border border-white/[0.12] p-2 space-y-1">
+                <div className="flex items-center justify-between text-[10.5px] font-mono-tech text-white/70">
+                  <span>LIVE DETECTIONS ({liveDetections.length})</span>
+                  {yoloMs !== undefined && yoloMs > 0 && (
+                    <span className="text-[#8ed4ff]">ONNX {yoloMs} ms</span>
+                  )}
+                </div>
+                {liveDetections.length > 0 ? (
+                  <div className="flex flex-wrap gap-1 max-h-16 overflow-y-auto glass-scroll">
+                    {liveDetections.slice(0, 8).map((d, i) => (
+                      <span
+                        key={`${d.label}-${i}`}
+                        className="rounded-[6px] bg-[#67c3ff]/20 border border-[#67c3ff]/40 px-1.5 py-0.5 text-[10px] font-mono-tech text-white"
+                      >
+                        {d.label} {(d.confidence * 100).toFixed(0)}%
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[10.5px] text-white/55">
+                    {latestEvent ? 'Belum ada objek di atas threshold pada frame terbaru.' : 'Menunggu frame live...'}
+                  </div>
+                )}
+              </div>
             </div>
-            <input
-              type="range"
-              min={0.25}
-              max={0.95}
-              step={0.01}
-              value={Number(node.config?.confidenceThreshold ?? 0.72)}
-              onChange={(e) => updateConfig('confidenceThreshold', Number(e.target.value))}
-              className="w-full accent-[#67c3ff] cursor-pointer"
-            />
-          </div>
-        )}
+          );
+        })()}
 
         {node.kind === 'opencv-filter' && (
           <div className="space-y-2 pt-1">
@@ -502,7 +858,7 @@ export function RightInspector({
                 </span>
               )}
             </div>
-            {latestEvent?.framePreviewData ? (
+            {hasBinaryLive || latestEvent?.framePreviewData ? (
               <canvas
                 ref={previewCanvasRef}
                 width={260}

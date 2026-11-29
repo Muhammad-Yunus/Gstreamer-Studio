@@ -7,6 +7,7 @@ export interface SinkUpstreamEffects {
   kernelSize: number;
   hasYolo: boolean;
   yoloThreshold: number;
+  yoloModelId: string | null;
   upstreamChain: PipelineNode[];
 }
 
@@ -60,7 +61,8 @@ export function resolveSinkUpstreamEffects(
 
   const kernelSize = Number(opencvNode?.config?.kernelSize ?? 5);
   const hasYolo = Boolean(yoloNode);
-  const yoloThreshold = Number(yoloNode?.config?.confidenceThreshold ?? 0.72);
+  const yoloThreshold = Number(yoloNode?.config?.confidenceThreshold ?? 0.45);
+  const yoloModelId = yoloNode?.config?.modelId ? String(yoloNode.config.modelId) : null;
 
   return {
     hasOpencv,
@@ -68,6 +70,7 @@ export function resolveSinkUpstreamEffects(
     kernelSize,
     hasYolo,
     yoloThreshold,
+    yoloModelId,
     upstreamChain,
   };
 }

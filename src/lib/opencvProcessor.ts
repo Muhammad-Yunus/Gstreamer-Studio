@@ -9,57 +9,47 @@ export interface ProcessedFrameResult {
   height: number;
 }
 
-/**
- * Real pixel-level Computer Vision kernel processor in TypeScript/Canvas
- * implementing OpenCV.js operations (Canny edge, Sobel gradient, Gaussian 5x5 blur,
- * Binary threshold) plus YOLO bounding-box OSD rendering.
- */
-export async function processFrameWithOpenCv(
-  canvas: HTMLCanvasElement,
-  imageDataUri: string | null,
+// Reusable scratch buffers to eliminate per-frame typed-array GC churn at 30 FPS
+let scratchGray = new Float32Array(0);
+let scratchOut = new Uint8ClampedArray(0);
+
+function ensureScratchBuffers(pixelCount: number) {
+  if (scratchGray.length < pixelCount) {
+    scratchGray = new Float32Array(pixelCount);
+  }
+  const rgbaLen = pixelCount * 4;
+  if (scratchOut.length < rgbaLen) {
+    scratchOut = new Uint8ClampedArray(rgbaLen);
+  }
+}
+
+function applyPixelKernelAndOsd(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
   operation: OpenCvOperation,
   kernelSize: number,
-  detections: YoloDetection[]
-): Promise<ProcessedFrameResult> {
-  const start = performance.now();
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
-    return { processingMs: 0, edgeDensity: 0, width: canvas.width, height: canvas.height };
-  }
-
-  const width = canvas.width;
-  const height = canvas.height;
-  ctx.clearRect(0, 0, width, height);
-
-  if (!imageDataUri) {
-    return { processingMs: 0, edgeDensity: 0, width, height };
-  }
-
-  await new Promise<void>((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      ctx.drawImage(img, 0, 0, width, height);
-      resolve();
-    };
-    img.onerror = () => resolve();
-    img.src = imageDataUri;
-  });
-
+  detections: YoloDetection[],
+  startTime: number
+): ProcessedFrameResult {
   let edgeDensity = 0;
 
   if (operation !== 'yolo-osd') {
     const imgData = ctx.getImageData(0, 0, width, height);
     const src = imgData.data;
-    const gray = new Float32Array(width * height);
+    const pixelCount = width * height;
+    ensureScratchBuffers(pixelCount);
 
-    for (let i = 0; i < width * height; i++) {
+    const gray = scratchGray;
+    const out = scratchOut;
+
+    for (let i = 0; i < pixelCount; i++) {
       const idx = i * 4;
       gray[i] = 0.299 * src[idx] + 0.587 * src[idx + 1] + 0.114 * src[idx + 2];
     }
 
     if (operation === 'gaussian') {
-      const radius = Math.max(1, Math.min(3, Math.floor(kernelSize / 2)));
-      const out = new Uint8ClampedArray(src.length);
+      const radius = Math.max(1, Math.min(2, Math.floor(kernelSize / 2)));
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
           let r = 0;
@@ -67,9 +57,9 @@ export async function processFrameWithOpenCv(
           let b = 0;
           let count = 0;
           for (let ky = -radius; ky <= radius; ky++) {
-            const ny = Math.min(height - 1, Math.max(0, y + ky));
+            const ny = ky + y < 0 ? 0 : ky + y >= height ? height - 1 : ky + y;
             for (let kx = -radius; kx <= radius; kx++) {
-              const nx = Math.min(width - 1, Math.max(0, x + kx));
+              const nx = kx + x < 0 ? 0 : kx + x >= width ? width - 1 : kx + x;
               const p = (ny * width + nx) * 4;
               r += src[p];
               g += src[p + 1];
@@ -84,12 +74,11 @@ export async function processFrameWithOpenCv(
           out[dst + 3] = 255;
         }
       }
-      imgData.data.set(out);
+      imgData.data.set(out.subarray(0, pixelCount * 4));
       ctx.putImageData(imgData, 0, 0);
     } else if (operation === 'threshold') {
-      const out = new Uint8ClampedArray(src.length);
       let active = 0;
-      for (let i = 0; i < width * height; i++) {
+      for (let i = 0; i < pixelCount; i++) {
         const val = gray[i] > 110 ? 255 : 16;
         if (val === 255) active++;
         const idx = i * 4;
@@ -98,32 +87,35 @@ export async function processFrameWithOpenCv(
         out[idx + 2] = val === 255 ? 255 : 32;
         out[idx + 3] = 255;
       }
-      edgeDensity = Number((active / (width * height)).toFixed(3));
-      imgData.data.set(out);
+      edgeDensity = Number((active / pixelCount).toFixed(3));
+      imgData.data.set(out.subarray(0, pixelCount * 4));
       ctx.putImageData(imgData, 0, 0);
     } else {
-      // Sobel / Canny edge magnitude kernel
-      const out = new Uint8ClampedArray(src.length);
+      // Fast L1 Sobel / Canny edge magnitude kernel (avoids expensive per-pixel Math.sqrt)
       let edgePixels = 0;
-      const highThresh = operation === 'canny' ? 75 : 42;
+      const highThresh = operation === 'canny' ? 95 : 52;
+      const isCanny = operation === 'canny';
 
       for (let y = 1; y < height - 1; y++) {
+        const rowPrev = (y - 1) * width;
+        const rowCur = y * width;
+        const rowNext = (y + 1) * width;
         for (let x = 1; x < width - 1; x++) {
-          const tl = gray[(y - 1) * width + (x - 1)];
-          const tc = gray[(y - 1) * width + x];
-          const tr = gray[(y - 1) * width + (x + 1)];
-          const ml = gray[y * width + (x - 1)];
-          const mr = gray[y * width + (x + 1)];
-          const bl = gray[(y + 1) * width + (x - 1)];
-          const bc = gray[(y + 1) * width + x];
-          const br = gray[(y + 1) * width + (x + 1)];
+          const tl = gray[rowPrev + x - 1];
+          const tc = gray[rowPrev + x];
+          const tr = gray[rowPrev + x + 1];
+          const ml = gray[rowCur + x - 1];
+          const mr = gray[rowCur + x + 1];
+          const bl = gray[rowNext + x - 1];
+          const bc = gray[rowNext + x];
+          const br = gray[rowNext + x + 1];
 
           const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
           const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-          const mag = Math.sqrt(gx * gx + gy * gy);
+          const mag = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
 
-          const dst = (y * width + x) * 4;
-          if (operation === 'canny') {
+          const dst = (rowCur + x) * 4;
+          if (isCanny) {
             const isEdge = mag > highThresh;
             if (isEdge) edgePixels++;
             out[dst] = isEdge ? 103 : 10;
@@ -131,8 +123,8 @@ export async function processFrameWithOpenCv(
             out[dst + 2] = isEdge ? 255 : 28;
             out[dst + 3] = 255;
           } else {
-            const clamped = Math.min(255, mag);
-            if (clamped > 65) edgePixels++;
+            const clamped = mag > 255 ? 255 : mag;
+            if (clamped > 75) edgePixels++;
             out[dst] = clamped * 0.55;
             out[dst + 1] = clamped * 0.9;
             out[dst + 2] = clamped;
@@ -140,8 +132,8 @@ export async function processFrameWithOpenCv(
           }
         }
       }
-      edgeDensity = Number((edgePixels / (width * height)).toFixed(3));
-      imgData.data.set(out);
+      edgeDensity = Number((edgePixels / pixelCount).toFixed(3));
+      imgData.data.set(out.subarray(0, pixelCount * 4));
       ctx.putImageData(imgData, 0, 0);
     }
   }
@@ -173,6 +165,68 @@ export async function processFrameWithOpenCv(
     }
   }
 
-  const processingMs = Number((performance.now() - start).toFixed(2));
+  const processingMs = Number((performance.now() - startTime).toFixed(2));
   return { processingMs, edgeDensity, width, height };
+}
+
+/**
+ * Synchronous zero-flicker ImageBitmap renderer for 30fps live GStreamer streams.
+ */
+export function drawBitmapWithOpenCv(
+  canvas: HTMLCanvasElement,
+  bitmap: ImageBitmap,
+  operation: OpenCvOperation,
+  kernelSize: number,
+  detections: YoloDetection[]
+): ProcessedFrameResult {
+  const start = performance.now();
+  const ctx = canvas.getContext('2d', { willReadFrequently: operation !== 'yolo-osd' });
+  if (!ctx) {
+    return { processingMs: 0, edgeDensity: 0, width: canvas.width, height: canvas.height };
+  }
+
+  const width = canvas.width;
+  const height = canvas.height;
+  ctx.drawImage(bitmap, 0, 0, width, height);
+
+  return applyPixelKernelAndOsd(ctx, width, height, operation, kernelSize, detections, start);
+}
+
+/**
+ * Legacy/Data-URI async frame processor (zero-flicker: draws only after image finishes decoding).
+ */
+export async function processFrameWithOpenCv(
+  canvas: HTMLCanvasElement,
+  imageDataUri: string | null,
+  operation: OpenCvOperation,
+  kernelSize: number,
+  detections: YoloDetection[]
+): Promise<ProcessedFrameResult> {
+  const start = performance.now();
+  const ctx = canvas.getContext('2d', { willReadFrequently: operation !== 'yolo-osd' });
+  if (!ctx) {
+    return { processingMs: 0, edgeDensity: 0, width: canvas.width, height: canvas.height };
+  }
+
+  const width = canvas.width;
+  const height = canvas.height;
+
+  if (!imageDataUri) {
+    ctx.clearRect(0, 0, width, height);
+    return { processingMs: 0, edgeDensity: 0, width, height };
+  }
+
+  const loaded = await new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = imageDataUri;
+  });
+
+  if (!loaded) {
+    return { processingMs: 0, edgeDensity: 0, width, height };
+  }
+
+  ctx.drawImage(loaded, 0, 0, width, height);
+  return applyPixelKernelAndOsd(ctx, width, height, operation, kernelSize, detections, start);
 }

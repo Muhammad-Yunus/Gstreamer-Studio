@@ -75,8 +75,8 @@ export async function createDefaultPipelineForUser(userId: string, name = 'Live 
         kind: 'yolo-inference',
         category: 'processing',
         title: 'YOLO v8 Inference',
-        subtitle: 'Person + Vehicle · 0.72',
-        instructions: 'nvinfer config-file-path=yolov8s-rtsp.onnx threshold=0.72 ! nvdsosd',
+        subtitle: 'YOLOv8n COCO · 0.45',
+        instructions: 'nvinfer config-file-path=yolov8n.onnx threshold=0.45 ! nvdsosd',
         x: 68,
         y: 368,
         width: 224,
@@ -84,9 +84,9 @@ export async function createDefaultPipelineForUser(userId: string, name = 'Live 
         isLocked: false,
         variant: 'branch-card',
         config: {
-          model: 'yolov8s-rtsp.onnx',
-          confidenceThreshold: 0.72,
-          classes: ['person', 'forklift', 'truck', 'helmet'],
+          model: 'YOLOv8n Default (COCO 80)',
+          confidenceThreshold: 0.45,
+          classes: ['person', 'car', 'bottle', 'chair'],
         },
         actions: [
           {

@@ -31,6 +31,8 @@ export interface OpencvMetrics {
   kernelSize?: number;
   roiCount?: number;
   processingMs?: number;
+  yoloModelName?: string;
+  yoloInferenceMs?: number;
 }
 
 export const users = gsSchema.table('users', {
@@ -129,3 +131,25 @@ export const streamIngestEvents = gsSchema.table('stream_ingest_events', {
   status: text('status').notNull().default('streaming'),
   ingestedAt: timestamp('ingested_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const yoloModels = gsSchema.table('yolo_models', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  ownerId: uuid('owner_id').references(() => users.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  fileName: text('file_name').notNull(),
+  storagePath: text('storage_path').notNull(),
+  isDefault: boolean('is_default').notNull().default(false),
+  architecture: text('architecture').notNull(),
+  inputName: text('input_name').notNull(),
+  inputShape: jsonb('input_shape').$type<Array<number | string>>().notNull().default([]),
+  inputWidth: integer('input_width').notNull().default(640),
+  inputHeight: integer('input_height').notNull().default(640),
+  outputName: text('output_name').notNull(),
+  outputShape: jsonb('output_shape').$type<Array<number | string>>().notNull().default([]),
+  outputLayout: text('output_layout').notNull(),
+  numClasses: integer('num_classes').notNull().default(80),
+  classNames: jsonb('class_names').$type<string[]>().notNull().default([]),
+  fileSizeBytes: integer('file_size_bytes').notNull().default(0),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+

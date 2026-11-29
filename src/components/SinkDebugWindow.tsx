@@ -9,7 +9,16 @@ import {
   Square,
   Upload,
 } from 'lucide-react';
-import { processFrameWithOpenCv, type OpenCvOperation } from '../lib/opencvProcessor.ts';
+import {
+  drawBitmapWithOpenCv,
+  processFrameWithOpenCv,
+  type OpenCvOperation,
+} from '../lib/opencvProcessor.ts';
+import {
+  subscribeLiveFrames,
+  type DecodedLiveFrame,
+  type LiveBinaryFramePacket,
+} from '../lib/liveFrameBus.ts';
 import { resolveSinkUpstreamEffects } from '../lib/pipelineGraph.ts';
 import type {
   NodeRuntimeStatus,
@@ -17,6 +26,7 @@ import type {
   PipelineNode,
   SinkDebugFrame,
   StreamIngestEvent,
+  YoloDetection,
 } from '../types/pipeline.ts';
 
 interface SinkDebugWindowProps {
@@ -32,6 +42,11 @@ interface SinkDebugWindowProps {
   onEnsurePipelineRunning: () => Promise<void>;
   onStartDebugFeed: (width?: number, height?: number) => Promise<void>;
   onStopDebugFeed: () => Promise<void>;
+  onInferFrame?: (
+    frameData: string,
+    modelId: string | null,
+    threshold: number
+  ) => Promise<{ detections: YoloDetection[]; inferenceMs: number } | null>;
   onClose: () => void;
 }
 
@@ -50,6 +65,7 @@ export function SinkDebugWindow({
   onEnsurePipelineRunning,
   onStartDebugFeed,
   onStopDebugFeed,
+  onInferFrame,
   onClose,
 }: SinkDebugWindowProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -64,10 +80,15 @@ export function SinkDebugWindow({
   const [localVideoFrame, setLocalVideoFrame] = useState<string | null>(null);
   const [localVideoName, setLocalVideoName] = useState<string | null>(null);
   const [localResolution, setLocalResolution] = useState<{ w: number; h: number } | null>(null);
+  const [localDetections, setLocalDetections] = useState<YoloDetection[]>([]);
+  const localInferBusyRef = useRef(false);
+  const [liveMeta, setLiveMeta] = useState<Omit<LiveBinaryFramePacket, 'jpeg'> | null>(null);
   const [cvStats, setCvStats] = useState<{ processingMs: number; edgeDensity: number }>({
     processingMs: 0,
     edgeDensity: 0,
   });
+  const latestLiveFrameRef = useRef<DecodedLiveFrame | null>(null);
+  const lastHudUpdateRef = useRef<number>(0);
 
   const effects = useMemo(
     () => resolveSinkUpstreamEffects(sinkNode.id, allNodes, edges),
@@ -82,10 +103,24 @@ export function SinkDebugWindow({
 
   const filteredDetections = useMemo(() => {
     if (!effects.hasYolo) return [];
+    if (liveMeta && liveMeta.detections.length > 0) {
+      return liveMeta.detections.filter((d) => d.confidence >= effects.yoloThreshold);
+    }
+    if (localVideoFrame && !latestEvent?.framePreviewData && !liveMeta) {
+      return localDetections.filter((d) => d.confidence >= effects.yoloThreshold);
+    }
     return (latestEvent?.yoloDetections || []).filter(
       (d) => d.confidence >= effects.yoloThreshold
     );
-  }, [effects.hasYolo, effects.yoloThreshold, latestEvent?.yoloDetections]);
+  }, [
+    effects.hasYolo,
+    effects.yoloThreshold,
+    liveMeta,
+    latestEvent?.framePreviewData,
+    latestEvent?.yoloDetections,
+    localVideoFrame,
+    localDetections,
+  ]);
 
   // If OpenCV node was removed from the graph while viewing opencv-only, revert to sink-final
   useEffect(() => {
@@ -94,16 +129,19 @@ export function SinkDebugWindow({
     }
   }, [effects.hasOpencv, viewMode]);
 
-  // If a real live stream frame arrives while FFmpeg test debug feed is running, stop test feed automatically
+  // If a real live stream frame arrives while FFmpeg/GStreamer test debug feed is running, stop test feed automatically
   useEffect(() => {
-    if (latestEvent?.framePreviewData && debugFeedActive) {
+    const isRealStream =
+      Boolean(latestEvent?.framePreviewData) ||
+      Boolean(liveMeta && liveMeta.streamKey !== 'gst-testsrc-01');
+    if (isRealStream && debugFeedActive) {
       void onStopDebugFeed();
     }
-  }, [latestEvent?.framePreviewData, debugFeedActive, onStopDebugFeed]);
+  }, [latestEvent?.framePreviewData, liveMeta, debugFeedActive, onStopDebugFeed]);
 
   // When opened without live frames yet, trigger real pipeline execution (never auto-start fake testsrc2)
   useEffect(() => {
-    if (latestEvent?.framePreviewData || localVideoUrl || debugFeedActive) return;
+    if (latestEvent?.framePreviewData || liveMeta || localVideoUrl || debugFeedActive) return;
     if (!sourceNode) return;
     let cancelled = false;
     setStartingFeed(true);
@@ -117,7 +155,7 @@ export function SinkDebugWindow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pipelineId]);
 
-  // Stop server-side FFmpeg debug feed on unmount
+  // Stop server-side debug feed on unmount
   useEffect(() => {
     return () => {
       void onStopDebugFeed();
@@ -125,7 +163,75 @@ export function SinkDebugWindow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Sample frames at ~10 fps if user loaded a local video file
+  // High-FPS binary GStreamer frame subscription (zero React re-render per frame)
+  useEffect(() => {
+    let rafId = 0;
+    let dirty = false;
+
+    const paintLatest = () => {
+      rafId = 0;
+      if (!dirty) return;
+      dirty = false;
+      const frame = latestLiveFrameRef.current;
+      const canvas = canvasRef.current;
+      if (!frame || !canvas) return;
+
+      const op: OpenCvOperation =
+        viewMode === 'raw-source'
+          ? 'yolo-osd'
+          : effects.hasOpencv
+          ? effects.opencvOperation
+          : 'yolo-osd';
+
+      const detections =
+        viewMode === 'raw-source' || viewMode === 'opencv-only' || !effects.hasYolo
+          ? []
+          : frame.meta.detections.filter((d) => d.confidence >= effects.yoloThreshold);
+
+      const res = drawBitmapWithOpenCv(
+        canvas,
+        frame.bitmap,
+        op,
+        effects.kernelSize,
+        detections
+      );
+
+      const now = performance.now();
+      if (now - lastHudUpdateRef.current >= 250) {
+        lastHudUpdateRef.current = now;
+        setLiveMeta(frame.meta);
+        setCvStats({ processingMs: res.processingMs, edgeDensity: res.edgeDensity });
+      }
+    };
+
+    const unsubscribe = subscribeLiveFrames(pipelineId, (frame) => {
+      latestLiveFrameRef.current = frame;
+      dirty = true;
+      if (lastHudUpdateRef.current === 0) {
+        lastHudUpdateRef.current = performance.now();
+        setLiveMeta(frame.meta);
+      }
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(paintLatest);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    pipelineId,
+    Boolean(liveMeta),
+    viewMode,
+    effects.hasOpencv,
+    effects.opencvOperation,
+    effects.kernelSize,
+    effects.hasYolo,
+    effects.yoloThreshold,
+  ]);
+
+  // Sample frames at ~15 fps if user loaded a local video file
   useEffect(() => {
     if (!localVideoUrl) return;
     const video = hiddenVideoRef.current;
@@ -150,27 +256,41 @@ export function SinkDebugWindow({
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, targetW, targetH);
       setLocalResolution({ w: video.videoWidth || targetW, h: video.videoHeight || targetH });
-      setLocalVideoFrame(off.toDataURL('image/jpeg', 0.75));
-    }, 100);
+      const dataUri = off.toDataURL('image/jpeg', 0.72);
+      setLocalVideoFrame(dataUri);
+
+      if (effects.hasYolo && onInferFrame && !localInferBusyRef.current) {
+        localInferBusyRef.current = true;
+        void onInferFrame(dataUri, effects.yoloModelId, effects.yoloThreshold)
+          .then((res) => {
+            if (res) setLocalDetections(res.detections);
+          })
+          .finally(() => {
+            localInferBusyRef.current = false;
+          });
+      }
+    }, 66);
 
     return () => {
       window.clearInterval(timer);
       URL.revokeObjectURL(localVideoUrl);
     };
-  }, [localVideoUrl]);
+  }, [localVideoUrl, effects.hasYolo, effects.yoloModelId, effects.yoloThreshold, onInferFrame]);
 
-  const activeFrameData =
-    latestEvent?.framePreviewData || localVideoFrame || debugFrame?.framePreviewData || null;
+  const fallbackFrameData =
+    localVideoFrame || latestEvent?.framePreviewData || debugFrame?.framePreviewData || null;
+  const hasLiveCanvasContent = Boolean(liveMeta || fallbackFrameData);
 
-  const activeFrameKey =
-    latestEvent?.id ||
+  const fallbackFrameKey =
     (localVideoFrame ? `local-${localVideoFrame.length}-${localVideoFrame.slice(-16)}` : null) ||
+    latestEvent?.id ||
     (debugFrame ? `dbg-${debugFrame.frameNum}` : 'none');
 
+  // Legacy/local file frame path (only when live binary stream is not active)
   useEffect(() => {
-    if (!canvasRef.current || !activeFrameData) return;
+    if (liveMeta && !localVideoFrame) return;
+    if (!canvasRef.current || !fallbackFrameData) return;
 
-    // Respect the actual pipeline graph: if no OpenCV node is connected, passthrough raw video!
     const op: OpenCvOperation =
       viewMode === 'raw-source'
         ? 'yolo-osd'
@@ -185,7 +305,7 @@ export function SinkDebugWindow({
 
     void processFrameWithOpenCv(
       canvasRef.current,
-      activeFrameData,
+      fallbackFrameData,
       op,
       effects.kernelSize,
       detections
@@ -193,8 +313,10 @@ export function SinkDebugWindow({
       setCvStats({ processingMs: res.processingMs, edgeDensity: res.edgeDensity });
     });
   }, [
-    activeFrameKey,
-    activeFrameData,
+    liveMeta,
+    localVideoFrame,
+    fallbackFrameKey,
+    fallbackFrameData,
     viewMode,
     effects.hasOpencv,
     effects.opencvOperation,
@@ -248,23 +370,29 @@ export function SinkDebugWindow({
       'rtsp://10.20.1.100:8554/live/annotated'
   );
 
-  const activeSourceLabel = latestEvent
+  const activeSourceLabel = liveMeta
+    ? `${liveMeta.streamKey} · ${liveMeta.codec}`
+    : latestEvent
     ? `${latestEvent.streamKey} · ${latestEvent.codec}`
     : localVideoName
     ? `Local Video · ${localVideoName}`
     : debugFrame
-    ? `FFmpeg Debug #${debugFrame.frameNum} · ${debugFrame.codec}`
+    ? `GStreamer Debug #${debugFrame.frameNum} · ${debugFrame.codec}`
     : sourceStatus?.summary || sinkStatus?.summary || 'Idle';
 
-  const displayFps = latestEvent
+  const displayFps = liveMeta
+    ? liveMeta.fps.toFixed(1)
+    : latestEvent
     ? latestEvent.fps.toFixed(1)
     : localVideoFrame
-    ? '10.0'
+    ? '15.0'
     : debugFrame
     ? debugFrame.fps.toFixed(1)
     : '0.0';
 
-  const displayBitrate = latestEvent
+  const displayBitrate = liveMeta
+    ? `${liveMeta.bitrateKbps} kbps`
+    : latestEvent
     ? `${latestEvent.bitrateKbps} kbps`
     : debugFrame
     ? `${debugFrame.bitrateKbps} kbps`
@@ -272,15 +400,19 @@ export function SinkDebugWindow({
     ? 'Local File'
     : '0 kbps';
 
-  const displayLatency = latestEvent
+  const displayLatency = liveMeta
+    ? `${liveMeta.latencyMs.toFixed(1)} ms`
+    : latestEvent
     ? `${latestEvent.latencyMs.toFixed(1)} ms`
     : debugFrame
-    ? '12.4 ms'
+    ? '8.0 ms'
     : localVideoFrame
     ? '0.0 ms'
     : '—';
 
-  const displayResolution = latestEvent
+  const displayResolution = liveMeta
+    ? `${liveMeta.width}x${liveMeta.height}`
+    : latestEvent
     ? `${latestEvent.frameWidth}x${latestEvent.frameHeight}`
     : localResolution
     ? `${localResolution.w}x${localResolution.h}`
@@ -355,7 +487,7 @@ export function SinkDebugWindow({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {!latestEvent?.framePreviewData && (
+            {!latestEvent?.framePreviewData && !liveMeta && (
               <>
                 <button
                   type="button"
@@ -434,7 +566,7 @@ export function SinkDebugWindow({
           <div className="text-[11px] font-mono-tech text-white/75 flex items-center gap-2">
             <Radio
               className={`w-3.5 h-3.5 ${
-                activeFrameData ? 'text-emerald-300' : 'text-[#7ec9ff]'
+                hasLiveCanvasContent ? 'text-emerald-300' : 'text-[#7ec9ff]'
               }`}
             />
             <span className="truncate max-w-[260px]">{activeSourceLabel}</span>
@@ -444,17 +576,17 @@ export function SinkDebugWindow({
         {/* Video Viewport */}
         <div className="flex-1 p-4 flex flex-col gap-3 overflow-y-auto glass-scroll">
           <div className="relative rounded-[14px] overflow-hidden border border-white/[0.2] bg-slate-950 aspect-video w-full flex items-center justify-center">
-            {activeFrameData ? (
+            {hasLiveCanvasContent ? (
               <>
                 <canvas
                   ref={canvasRef}
-                  width={640}
-                  height={360}
+                  width={liveMeta?.width || 640}
+                  height={liveMeta?.height || 360}
                   className="w-full h-full object-contain"
                 />
-                {!latestEvent?.framePreviewData && sourceStatus?.state === 'warning' && (
+                {!latestEvent?.framePreviewData && !liveMeta && sourceStatus?.state === 'warning' && (
                   <div className="absolute top-2.5 left-2.5 rounded-[8px] bg-slate-950/80 border border-white/[0.18] px-2.5 py-1 text-[10.5px] font-mono-tech text-white/85">
-                    RTSP {sourceStatus.summary} · Running local FFmpeg debug stream
+                    RTSP {sourceStatus.summary} · Running local GStreamer debug stream
                   </div>
                 )}
               </>

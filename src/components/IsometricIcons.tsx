@@ -2,14 +2,12 @@ import React from 'react';
 
 export function StudioLogoEmblem({ className = 'w-8 h-8' }: { className?: string }) {
   return (
-    <svg viewBox="0 0 36 36" fill="none" className={className} aria-hidden="true">
-      <circle cx="18" cy="18" r="15.5" stroke="white" strokeWidth="2.4" />
-      <path
-        d="M18 8.5C14.4 8.5 11.5 11.4 11.5 15C11.5 17.5 12.9 19.6 14.9 20.7L13.5 27.5H22.5L21.1 20.7C23.1 19.6 24.5 17.5 24.5 15C24.5 11.4 21.6 8.5 18 8.5Z"
-        fill="white"
-      />
-      <circle cx="18" cy="14.8" r="3" fill="#637488" />
-    </svg>
+    <img
+      src="/assets/aistudio/image_22759d50.png"
+      alt="GStreamer"
+      draggable={false}
+      className={`object-contain brightness-0 invert select-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.22)] ${className}`}
+    />
   );
 }
 

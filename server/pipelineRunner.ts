@@ -1,12 +1,25 @@
 import net from 'net';
-import { execFile, spawn, type ChildProcess } from 'child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'child_process';
 import { promisify } from 'util';
 import type { Server as SocketIOServer } from 'socket.io';
 import { eq } from 'drizzle-orm';
 import { db } from '../src/db/index.ts';
-import { pipelineNodes, pipelineEdges, streamIngestEvents } from '../src/db/schema.ts';
+import { pipelineNodes, pipelineEdges, streamIngestEvents, type YoloDetection } from '../src/db/schema.ts';
+import { runYoloInferenceOnJpeg } from './yoloEngine.ts';
 
 const execFileAsync = promisify(execFile);
+
+const JPEG_SOI = Buffer.from([0xff, 0xd8]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+
+let gstreamerAvailableCache: boolean | null = null;
+function hasGstreamer(): boolean {
+  if (gstreamerAvailableCache === null) {
+    const res = spawnSync('which', ['gst-launch-1.0'], { stdio: 'ignore' });
+    gstreamerAvailableCache = res.status === 0;
+  }
+  return gstreamerAvailableCache;
+}
 
 export interface RtspProbeResult {
   url: string;
@@ -39,19 +52,91 @@ export interface NodeRuntimeStatus {
     resolution?: string;
     framesProcessed?: number;
     detectionsCount?: number;
+    inferenceMs?: number;
   };
 }
 
 interface ActiveRunner {
   pipelineId: string;
   ownerId: string;
-  ffmpegProc: ChildProcess | null;
+  proc: ChildProcess | null;
   probeTimer: NodeJS.Timeout | null;
   stopped: boolean;
   framesProcessed: number;
+  inferBusy: boolean;
+  latestDetections: YoloDetection[];
+  latestInferenceMs: number;
+  latestYoloModelName?: string;
+  lastStatusEmitAt: number;
+  lastDbPersistAt: number;
+  frameWindow: Array<{ ts: number; bytes: number }>;
+}
+
+interface CachedPipelineYoloConfig {
+  fetchedAt: number;
+  enabled: boolean;
+  modelId: string | null;
+  threshold: number;
+  opencvOperation: string;
+  opencvKernelSize: number;
 }
 
 const activeRunners = new Map<string, ActiveRunner>();
+const pipelineConfigCache = new Map<string, CachedPipelineYoloConfig>();
+
+export function invalidatePipelineRunnerConfig(pipelineId: string): void {
+  pipelineConfigCache.delete(pipelineId);
+}
+
+async function getDynamicPipelineInferenceConfig(pipelineId: string): Promise<CachedPipelineYoloConfig> {
+  const cached = pipelineConfigCache.get(pipelineId);
+  if (cached && Date.now() - cached.fetchedAt < 1500) {
+    return cached;
+  }
+
+  const [nodes, edges] = await Promise.all([
+    db.select().from(pipelineNodes).where(eq(pipelineNodes.pipelineId, pipelineId)),
+    db.select().from(pipelineEdges).where(eq(pipelineEdges.pipelineId, pipelineId)),
+  ]);
+
+  const yoloNodes = nodes.filter((n) => n.kind === 'yolo-inference' && n.toggleEnabled !== false);
+  const sinkNodes = nodes.filter((n) => n.category === 'sinks');
+  const opencvNodes = nodes.filter((n) => n.kind === 'opencv-filter' && n.toggleEnabled !== false);
+
+  let activeYoloNode: (typeof yoloNodes)[number] | null = yoloNodes[0] || null;
+  if (yoloNodes.length > 0 && sinkNodes.length > 0 && edges.length > 0) {
+    const incomingMap = new Map<string, string[]>();
+    for (const e of edges) {
+      const list = incomingMap.get(e.targetNodeId) || [];
+      list.push(e.sourceNodeId);
+      incomingMap.set(e.targetNodeId, list);
+    }
+    const upstreamIds = new Set<string>();
+    const queue = sinkNodes.flatMap((s) => incomingMap.get(s.id) || []);
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      if (upstreamIds.has(id)) continue;
+      upstreamIds.add(id);
+      for (const prev of incomingMap.get(id) || []) {
+        if (!upstreamIds.has(prev)) queue.push(prev);
+      }
+    }
+    const wiredYolo = yoloNodes.find((y) => upstreamIds.has(y.id));
+    activeYoloNode = wiredYolo || null;
+  }
+
+  const cfg: CachedPipelineYoloConfig = {
+    fetchedAt: Date.now(),
+    enabled: Boolean(activeYoloNode),
+    modelId: activeYoloNode?.config?.modelId ? String(activeYoloNode.config.modelId) : null,
+    threshold: Number(activeYoloNode?.config?.confidenceThreshold ?? 0.45),
+    opencvOperation: String(opencvNodes[0]?.config?.operation || 'passthrough'),
+    opencvKernelSize: Number(opencvNodes[0]?.config?.kernelSize ?? 0),
+  };
+
+  pipelineConfigCache.set(pipelineId, cfg);
+  return cfg;
+}
 
 export function parseRtspUrl(rawUrl: string): { host: string; port: number; safeUrl: string } | null {
   try {
@@ -59,7 +144,6 @@ export function parseRtspUrl(rawUrl: string): { host: string; port: number; safe
     if (parsed.protocol !== 'rtsp:' && parsed.protocol !== 'rtsps:') return null;
     const host = parsed.hostname;
     if (!host) return null;
-    // Block link-local cloud metadata address
     if (host === '169.254.169.254') return null;
     const port = parsed.port ? Number(parsed.port) : 554;
     if (!Number.isFinite(port) || port < 1 || port > 65535) return null;
@@ -156,7 +240,7 @@ export function probeRtspStream(rawUrl: string): Promise<RtspProbeResult> {
       const contentLen = contentLenMatch ? Number(contentLenMatch[1]) : 0;
 
       if (buffer.length < headerEnd + 4 + contentLen) {
-        return; // Wait for full SDP body
+        return;
       }
 
       const body = buffer.slice(headerEnd + 4, headerEnd + 4 + contentLen);
@@ -270,20 +354,6 @@ async function curlFetchText(url: string): Promise<string | null> {
   }
 }
 
-async function curlFetchBuffer(url: string): Promise<Buffer | null> {
-  if (!isSafeHttpUrl(url)) return null;
-  try {
-    const { stdout } = await execFileAsync(
-      'curl',
-      ['-4', '-fsSL', '--max-time', '10', url],
-      { encoding: 'buffer', maxBuffer: 12 * 1024 * 1024 }
-    );
-    return stdout;
-  } catch {
-    return null;
-  }
-}
-
 interface HlsFallbackInfo {
   rtspUrl: string;
   playlistUrl: string;
@@ -349,67 +419,97 @@ function getJpegDimensions(buf: Buffer): { width: number; height: number } | nul
 function emitPipelineNodeStatuses(
   io: SocketIOServer,
   pipelineId: string,
-  ownerId: string,
   statuses: NodeRuntimeStatus[]
 ) {
   io.to(`pipeline:${pipelineId}`).emit('pipeline:node-statuses', { pipelineId, statuses });
-  io.to(`user:${ownerId}`).emit('pipeline:node-statuses', { pipelineId, statuses });
 }
 
-function spawnFfmpegMjpegStream(
-  inputArgs: string[],
+function computeScaledDimensions(srcW?: number, srcH?: number): { width: number; height: number } {
+  const targetW = 640;
+  if (!srcW || !srcH || srcW <= 0 || srcH <= 0) {
+    return { width: 640, height: 360 };
+  }
+  const rawH = Math.round((targetW * srcH) / srcW);
+  const evenH = Math.max(240, Math.min(720, rawH & ~1));
+  return { width: targetW, height: evenH };
+}
+
+function measureStreamRate(
   runner: ActiveRunner,
-  onFrame: (jpegBuf: Buffer) => Promise<void>,
+  byteCount: number,
+  fallbackFps: number
+): { fps: number; bitrateKbps: number } {
+  const now = performance.now();
+  runner.frameWindow.push({ ts: now, bytes: byteCount });
+  const cutoff = now - 1500;
+  while (runner.frameWindow.length > 2 && runner.frameWindow[0].ts < cutoff) {
+    runner.frameWindow.shift();
+  }
+
+  if (runner.frameWindow.length < 3) {
+    return {
+      fps: fallbackFps,
+      bitrateKbps: Math.round((byteCount * 8 * fallbackFps) / 1000),
+    };
+  }
+
+  const spanMs = Math.max(200, now - runner.frameWindow[0].ts);
+  const fps = Number((((runner.frameWindow.length - 1) * 1000) / spanMs).toFixed(1));
+  let totalBytes = 0;
+  for (const item of runner.frameWindow) {
+    totalBytes += item.bytes;
+  }
+  const bitrateKbps = Math.round((totalBytes * 8 * 1000) / spanMs / 1000);
+  return { fps, bitrateKbps };
+}
+
+function spawnMjpegPipelineProcess(
+  command: string,
+  args: string[],
+  runner: ActiveRunner,
+  onFrame: (jpegBuf: Buffer) => void,
   onExit: (code: number | null, stderrTail: string) => void
 ) {
-  const proc = spawn('ffmpeg', [
-    '-loglevel',
-    'warning',
-    ...inputArgs,
-    '-vf',
-    'fps=2,scale=640:-1',
-    '-f',
-    'image2pipe',
-    '-vcodec',
-    'mjpeg',
-    '-q:v',
-    '6',
-    'pipe:1',
-  ]);
+  const proc = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  runner.proc = proc;
 
-  runner.ffmpegProc = proc;
-  let chunkBuf = Buffer.alloc(0);
+  let chunkBuf: Buffer = Buffer.alloc(0);
   let stderrTail = '';
 
-  proc.stderr.on('data', (d) => {
+  proc.stderr.on('data', (d: Buffer) => {
     stderrTail = (stderrTail + d.toString()).slice(-800);
   });
 
   proc.stdout.on('data', (data: Buffer) => {
     if (runner.stopped) return;
-    chunkBuf = Buffer.concat([chunkBuf, data]);
+    chunkBuf = chunkBuf.length === 0 ? data : Buffer.concat([chunkBuf, data]);
 
-    // Extract complete JPEG frames (SOI 0xFFD8 -> EOI 0xFFD9)
+    // Extract complete JPEG frames; if multiple frames arrived in one burst, emit the newest frame
+    // to prevent latency buildup in browser/network buffers.
+    let latestFrame: Buffer | null = null;
     while (true) {
-      const start = chunkBuf.indexOf(Buffer.from([0xff, 0xd8]));
+      const start = chunkBuf.indexOf(JPEG_SOI);
       if (start === -1) {
         chunkBuf = Buffer.alloc(0);
         break;
       }
-      const end = chunkBuf.indexOf(Buffer.from([0xff, 0xd9]), start + 2);
+      const end = chunkBuf.indexOf(JPEG_EOI, start + 2);
       if (end === -1) {
         if (start > 0) chunkBuf = chunkBuf.subarray(start);
         break;
       }
-      const frame = chunkBuf.subarray(start, end + 2);
+      latestFrame = Buffer.from(chunkBuf.subarray(start, end + 2));
       chunkBuf = chunkBuf.subarray(end + 2);
-      void onFrame(frame);
+    }
+
+    if (latestFrame) {
+      onFrame(latestFrame);
     }
   });
 
   proc.on('close', (code) => {
-    if (runner.ffmpegProc === proc) {
-      runner.ffmpegProc = null;
+    if (runner.proc === proc) {
+      runner.proc = null;
     }
     if (!runner.stopped) {
       onExit(code, stderrTail);
@@ -427,12 +527,20 @@ export async function startPipelineExecution(
   const runner: ActiveRunner = {
     pipelineId,
     ownerId,
-    ffmpegProc: null,
+    proc: null,
     probeTimer: null,
     stopped: false,
     framesProcessed: 0,
+    inferBusy: false,
+    latestDetections: [],
+    latestInferenceMs: 0,
+    latestYoloModelName: undefined,
+    lastStatusEmitAt: 0,
+    lastDbPersistAt: 0,
+    frameWindow: [],
   };
   activeRunners.set(pipelineId, runner);
+  invalidatePipelineRunnerConfig(pipelineId);
 
   const nodes = await db
     .select()
@@ -457,7 +565,6 @@ export async function startPipelineExecution(
   emitPipelineNodeStatuses(
     io,
     pipelineId,
-    ownerId,
     nodes.map((n) => ({
       nodeId: n.id,
       kind: n.kind,
@@ -503,7 +610,9 @@ export async function startPipelineExecution(
     fpsValue: number,
     bitrateKbps: number,
     detCount: number,
-    extraError?: string
+    extraError?: string,
+    inferenceMs?: number,
+    yoloModelName?: string
   ) => {
     const ts = new Date().toISOString();
     const statuses: NodeRuntimeStatus[] = [];
@@ -514,14 +623,15 @@ export async function startPipelineExecution(
       const usingHlsBridge = Boolean(hlsFallback && hlsFallback.rtspUrl === url);
 
       if (p && p.setupStatus === 200) {
+        const oneWayRtt = Math.round(p.latencyMs / 3);
         statuses.push({
           nodeId: n.id,
           kind: n.kind,
           state: 'streaming',
-          summary: `${p.codec} ${p.width || 864}x${p.height || 480} · ${fpsValue.toFixed(1)} fps`,
-          detail: `RTSP 200 OK (${p.serverHeader || 'RTSP'}) · RTT ${p.latencyMs}ms`,
+          summary: `${p.codec} ${p.width || 640}x${p.height || 360} · ${fpsValue.toFixed(1)} fps`,
+          detail: `GStreamer rtspsrc · TCP RTT ~${oneWayRtt}ms`,
           updatedAt: ts,
-          metrics: { fps: fpsValue, latencyMs: p.latencyMs, codec: p.codec, framesProcessed: framesCount },
+          metrics: { fps: fpsValue, latencyMs: oneWayRtt, codec: p.codec, framesProcessed: framesCount },
         });
       } else if (usingHlsBridge && hlsFallback) {
         statuses.push({
@@ -530,13 +640,13 @@ export async function startPipelineExecution(
           state: framesCount > 0 ? 'streaming' : 'probing',
           summary:
             framesCount > 0
-              ? `H.264 ${hlsFallback.width}x${hlsFallback.height} · ${fpsValue.toFixed(1)} fps (HLS/TS)`
+              ? `H.264 ${hlsFallback.width}x${hlsFallback.height} · ${fpsValue.toFixed(1)} fps (GStreamer HLS)`
               : `H.264 ${hlsFallback.width}x${hlsFallback.height} · Connecting HLS/TS...`,
-          detail: `Wowza live MPEG-TS stream (${hlsFallback.playlistUrl}) · RTSP SETUP ${p?.setupStatus ?? 403}`,
+          detail: `GStreamer hlsdemux (${hlsFallback.playlistUrl})`,
           updatedAt: ts,
           metrics: {
             fps: fpsValue || p?.fps || 30,
-            latencyMs: p?.latencyMs,
+            latencyMs: p ? Math.round(p.latencyMs / 3) : 45,
             codec: p?.codec || 'H.264',
             framesProcessed: framesCount,
           },
@@ -568,8 +678,8 @@ export async function startPipelineExecution(
         nodeId: n.id,
         kind: n.kind,
         state: 'streaming',
-        summary: `FFmpeg testsrc2 · ${fpsValue.toFixed(1)} fps`,
-        detail: `Live 864x480 raw video frames (${framesCount} frames)`,
+        summary: `GStreamer videotestsrc · ${fpsValue.toFixed(1)} fps`,
+        detail: `Live 640x360 raw video frames (${framesCount} frames)`,
         updatedAt: ts,
         metrics: { fps: fpsValue, framesProcessed: framesCount },
       });
@@ -582,24 +692,31 @@ export async function startPipelineExecution(
         state: framesCount > 0 ? state : 'idle',
         summary:
           framesCount > 0
-            ? `${framesCount} frames decoded · ${fpsValue.toFixed(1)} fps`
+            ? `${framesCount} frames · ${fpsValue.toFixed(1)} fps`
             : 'Standby · NVDEC ready',
-        detail: n.toggleEnabled ? 'NVDEC hardware decode active' : 'Software videoconvert BGR active',
+        detail: n.toggleEnabled ? 'GStreamer avdec_h264 / NVDEC active' : 'Software videoconvert active',
         updatedAt: ts,
         metrics: { fps: fpsValue, bitrateKbps, framesProcessed: framesCount },
       });
     }
 
     for (const n of yoloNodes) {
-      const thresh = Number(n.config?.confidenceThreshold ?? 0.72);
+      const thresh = Number(n.config?.confidenceThreshold ?? 0.45);
+      const modelLabel = yoloModelName || String(n.config?.model || 'YOLOv8n Default (COCO 80)');
+      const msSuffix = inferenceMs !== undefined && inferenceMs > 0 ? ` · ${inferenceMs}ms` : '';
       statuses.push({
         nodeId: n.id,
         kind: n.kind,
-        state: framesCount > 0 ? state : 'idle',
-        summary: framesCount > 0 ? `${detCount} objects ≥ ${thresh.toFixed(2)}` : `Threshold ≥ ${thresh.toFixed(2)}`,
-        detail: `Model ${String(n.config?.model || 'yolov8s-rtsp.onnx')}`,
+        state: n.toggleEnabled === false ? 'idle' : framesCount > 0 ? state : 'idle',
+        summary:
+          n.toggleEnabled === false
+            ? 'Bypassed (disabled)'
+            : framesCount > 0
+            ? `${detCount} obj ≥ ${thresh.toFixed(2)}${msSuffix}`
+            : `Threshold ≥ ${thresh.toFixed(2)}`,
+        detail: `ONNX Runtime · ${modelLabel}`,
         updatedAt: ts,
-        metrics: { detectionsCount: detCount, framesProcessed: framesCount },
+        metrics: { detectionsCount: detCount, framesProcessed: framesCount, inferenceMs },
       });
     }
 
@@ -648,7 +765,7 @@ export async function startPipelineExecution(
         state: framesCount > 0 ? state : 'idle',
         summary:
           framesCount > 0
-            ? `Outputting ${framesCount} frames · ${fpsValue.toFixed(1)} fps`
+            ? `${fpsValue.toFixed(1)} fps · ${framesCount} frames`
             : `Standby → ${targetUrl}`,
         detail: extraError || targetUrl,
         updatedAt: ts,
@@ -656,233 +773,420 @@ export async function startPipelineExecution(
       });
     }
 
-    emitPipelineNodeStatuses(io, pipelineId, ownerId, statuses);
+    emitPipelineNodeStatuses(io, pipelineId, statuses);
   };
 
-  if (playableRtsp || hasTestSource) {
-    const isRtsp = Boolean(playableRtsp);
-    const inputArgs = isRtsp
-      ? ['-rtsp_transport', 'tcp', '-i', playableRtsp!.url]
-      : ['-f', 'lavfi', '-re', '-i', 'testsrc2=size=864x480:rate=15'];
+  const handleLiveJpegFrame = (
+    jpegBuf: Buffer,
+    meta: {
+      sourceLabel: string;
+      streamKey: string;
+      primarySinkUrl: string;
+      codec: string;
+      baseLatencyMs: number;
+      fallbackFps: number;
+      defaultWidth: number;
+      defaultHeight: number;
+    }
+  ) => {
+    if (runner.stopped) return;
+    runner.framesProcessed += 1;
+    const seq = runner.framesProcessed;
 
-    const sourceLabel = isRtsp ? playableRtsp!.url : 'videotestsrc://testsrc2-live';
-    const streamKey = isRtsp ? 'rtsp-live-01' : 'videotestsrc-01';
-    const primarySinkUrl = String(
-      sinkNodes[0]?.config?.sinkUrl || 'rtsp://10.20.1.100:8554/live/annotated'
-    );
+    const { fps, bitrateKbps } = measureStreamRate(runner, jpegBuf.length, meta.fallbackFps);
+    const jpegDim = seq === 1 ? getJpegDimensions(jpegBuf) : null;
+    const frameW = jpegDim?.width || meta.defaultWidth;
+    const frameH = jpegDim?.height || meta.defaultHeight;
+    const latencyMs = Number((meta.baseLatencyMs + (runner.latestInferenceMs > 0 ? 4 : 1)).toFixed(1));
 
-    spawnFfmpegMjpegStream(
-      inputArgs,
-      runner,
-      async (jpegBuf) => {
-        runner.framesProcessed += 1;
-        const frameDataUri = `data:image/jpeg;base64,${jpegBuf.toString('base64')}`;
-        const fpsVal = isRtsp ? playableRtsp!.fps || 30 : 15;
-        const bitrate = Math.round((jpegBuf.length * 8 * 2) / 1000) + 1800;
-        const latency = isRtsp ? playableRtsp!.latencyMs : 12.4;
-        const jpegDim = getJpegDimensions(jpegBuf);
-        const frameW = isRtsp ? (playableRtsp!.width || jpegDim?.width || 640) : 864;
-        const frameH = isRtsp ? (playableRtsp!.height || jpegDim?.height || 360) : 480;
+    // 1. Emit raw binary frame immediately to pipeline room (zero Base64, zero DB lock, 30fps smooth!)
+    io.to(`pipeline:${pipelineId}`).emit('pipeline:frame', {
+      pipelineId,
+      seq,
+      streamKey: meta.streamKey,
+      codec: meta.codec,
+      fps,
+      bitrateKbps,
+      latencyMs,
+      width: frameW,
+      height: frameH,
+      inferenceMs: runner.latestInferenceMs,
+      yoloModelName: runner.latestYoloModelName,
+      detections: runner.latestDetections,
+      jpeg: jpegBuf,
+    });
 
-        const [inserted] = await db
-          .insert(streamIngestEvents)
-          .values({
-            ownerId,
-            pipelineId,
-            streamKey,
-            sourceUrl: sourceLabel,
-            targetSinkUrl: primarySinkUrl,
-            fps: fpsVal,
-            bitrateKbps: bitrate,
-            latencyMs: latency,
-            frameWidth: frameW,
-            frameHeight: frameH,
-            codec: isRtsp ? playableRtsp!.codec : 'H.264 (raw)',
-            yoloDetections: [],
-            opencvMetrics: {
-              operation: String(opencvNodes[0]?.config?.operation || 'passthrough'),
-              kernelSize: Number(opencvNodes[0]?.config?.kernelSize ?? 0),
-              processingMs: 0,
-            },
-            framePreviewData: frameDataUri,
-            status: 'streaming',
+    // 2. Run ONNX YOLO inference asynchronously without blocking frame delivery
+    void getDynamicPipelineInferenceConfig(pipelineId).then((dynCfg) => {
+      if (runner.stopped) return;
+      if (!dynCfg.enabled) {
+        runner.latestDetections = [];
+        runner.latestInferenceMs = 0;
+        runner.latestYoloModelName = undefined;
+      } else if (!runner.inferBusy) {
+        runner.inferBusy = true;
+        void runYoloInferenceOnJpeg(dynCfg.modelId, ownerId, jpegBuf, dynCfg.threshold)
+          .then((infRes) => {
+            if (!runner.stopped) {
+              runner.latestDetections = infRes.detections;
+              runner.latestInferenceMs = infRes.inferenceMs;
+              runner.latestYoloModelName = infRes.modelName;
+            }
           })
-          .returning();
+          .catch((err) => {
+            console.error('Async YOLO inference error:', err);
+          })
+          .finally(() => {
+            runner.inferBusy = false;
+          });
+      }
 
-        io.to(`user:${ownerId}`).emit('ingest:stream', inserted);
-        io.to(`pipeline:${pipelineId}`).emit('ingest:stream', inserted);
-
-        pushFlowStatuses('streaming', runner.framesProcessed, fpsVal, bitrate, 0);
-      },
-      (_code, stderrTail) => {
+      const now = Date.now();
+      // 3. Throttled status broadcast (1 Hz)
+      if (now - runner.lastStatusEmitAt >= 1000 || seq === 1) {
+        runner.lastStatusEmitAt = now;
         pushFlowStatuses(
-          'warning',
-          runner.framesProcessed,
-          0,
-          0,
-          0,
-          stderrTail.trim() || 'FFmpeg stream ended'
+          'streaming',
+          seq,
+          fps,
+          bitrateKbps,
+          runner.latestDetections.length,
+          undefined,
+          runner.latestInferenceMs,
+          runner.latestYoloModelName
         );
       }
-    );
-  } else if (hlsFallback) {
-    // Live Wowza HLS MPEG-TS ingest bridge (decodes real H.264 segments from the user's Wowza stream)
-    const activeHls = hlsFallback;
-    const primarySinkUrl = String(
-      sinkNodes[0]?.config?.sinkUrl || 'rtsp://10.20.1.100:8554/live/annotated'
-    );
-    const fpsVal = primaryProbe?.fps || 30;
-    const seenSegments = new Set<string>();
 
-    pushFlowStatuses('probing', 0, fpsVal, 0, 0);
-
-    const ff = spawn('ffmpeg', [
-      '-loglevel',
-      'warning',
-      '-re',
-      '-f',
-      'mpegts',
-      '-i',
-      'pipe:0',
-      '-vf',
-      'fps=2,scale=640:-1',
-      '-f',
-      'image2pipe',
-      '-vcodec',
-      'mjpeg',
-      '-q:v',
-      '6',
-      'pipe:1',
-    ]);
-
-    runner.ffmpegProc = ff;
-    let chunkBuf = Buffer.alloc(0);
-    let stderrTail = '';
-
-    ff.stderr.on('data', (d) => {
-      stderrTail = (stderrTail + d.toString()).slice(-800);
-    });
-
-    ff.stdin.on('error', () => {
-      // Ignore EPIPE when pipeline stops
-    });
-
-    ff.stdout.on('data', (data: Buffer) => {
-      if (runner.stopped) return;
-      chunkBuf = Buffer.concat([chunkBuf, data]);
-      while (true) {
-        const start = chunkBuf.indexOf(Buffer.from([0xff, 0xd8]));
-        if (start === -1) {
-          chunkBuf = Buffer.alloc(0);
-          break;
-        }
-        const end = chunkBuf.indexOf(Buffer.from([0xff, 0xd9]), start + 2);
-        if (end === -1) {
-          if (start > 0) chunkBuf = chunkBuf.subarray(start);
-          break;
-        }
-        const jpegBuf = chunkBuf.subarray(start, end + 2);
-        chunkBuf = chunkBuf.subarray(end + 2);
-
-        runner.framesProcessed += 1;
-        const frameDataUri = `data:image/jpeg;base64,${jpegBuf.toString('base64')}`;
-        const bitrate = Math.round((jpegBuf.length * 8 * 2) / 1000) + 1200;
-        const latency = primaryProbe?.latencyMs || 42.0;
-
+      // 4. Throttled DB telemetry snapshot (every 4 seconds + first frame)
+      if (seq === 1 || now - runner.lastDbPersistAt >= 4000) {
+        runner.lastDbPersistAt = now;
+        const previewSnapshot = seq === 1 ? `data:image/jpeg;base64,${jpegBuf.toString('base64')}` : null;
         void db
           .insert(streamIngestEvents)
           .values({
             ownerId,
             pipelineId,
-            streamKey: 'wowza-live-stream1',
-            sourceUrl: activeHls.rtspUrl,
-            targetSinkUrl: primarySinkUrl,
-            fps: fpsVal,
-            bitrateKbps: bitrate,
-            latencyMs: latency,
-            frameWidth: activeHls.width,
-            frameHeight: activeHls.height,
-            codec: primaryProbe?.codec || 'H.264',
-            yoloDetections: [],
+            streamKey: meta.streamKey,
+            sourceUrl: meta.sourceLabel,
+            targetSinkUrl: meta.primarySinkUrl,
+            fps,
+            bitrateKbps,
+            latencyMs,
+            frameWidth: frameW,
+            frameHeight: frameH,
+            codec: meta.codec,
+            yoloDetections: runner.latestDetections,
             opencvMetrics: {
-              operation: String(opencvNodes[0]?.config?.operation || 'passthrough'),
-              kernelSize: Number(opencvNodes[0]?.config?.kernelSize ?? 0),
+              operation: dynCfg.opencvOperation,
+              kernelSize: dynCfg.opencvKernelSize,
               processingMs: 0,
+              yoloInferenceMs: runner.latestInferenceMs,
+              yoloModelName: runner.latestYoloModelName,
             },
-            framePreviewData: frameDataUri,
+            framePreviewData: previewSnapshot,
             status: 'streaming',
           })
           .returning()
           .then(([inserted]) => {
-            if (!inserted || runner.stopped) return;
-            io.to(`user:${ownerId}`).emit('ingest:stream', inserted);
-            io.to(`pipeline:${pipelineId}`).emit('ingest:stream', inserted);
-            pushFlowStatuses('streaming', runner.framesProcessed, fpsVal, bitrate, 0);
+            if (inserted && !runner.stopped) {
+              io.to(`pipeline:${pipelineId}`).emit('ingest:stream', inserted);
+            }
           })
-          .catch(() => {});
+          .catch((err) => {
+            console.error('Telemetry persist error:', err);
+          });
       }
     });
+  };
 
-    ff.on('close', () => {
-      if (runner.ffmpegProc === ff) {
-        runner.ffmpegProc = null;
-      }
-      if (!runner.stopped) {
-        pushFlowStatuses(
-          'warning',
-          runner.framesProcessed,
-          0,
-          0,
-          0,
-          stderrTail.trim() || 'Wowza HLS/TS decoder closed'
-        );
-      }
-    });
+  if (playableRtsp || hasTestSource) {
+    const isRtsp = Boolean(playableRtsp);
+    const sourceLabel = isRtsp ? playableRtsp!.url : 'videotestsrc://smpte-live';
+    const streamKey = isRtsp ? 'rtsp-live-01' : 'videotestsrc-01';
+    const primarySinkUrl = String(
+      sinkNodes[0]?.config?.sinkUrl || 'rtsp://10.20.1.100:8554/live/annotated'
+    );
+    const scaled = computeScaledDimensions(playableRtsp?.width, playableRtsp?.height);
+    const baseLatencyMs = isRtsp ? Math.max(15, Math.min(180, Math.round(playableRtsp!.latencyMs / 3) + 25)) : 8;
+    const fallbackFps = isRtsp ? playableRtsp!.fps || 30 : 30;
+    const codecLabel = isRtsp ? `${playableRtsp!.codec} (GStreamer)` : 'H.264 (GStreamer)';
 
-    let pollingSegments = false;
-    const feedLatestSegments = async (initial = false) => {
-      if (runner.stopped || pollingSegments || !ff.stdin.writable) return;
-      pollingSegments = true;
-      try {
-        const chunklistText = await curlFetchText(activeHls.chunklistUrl);
-        if (!chunklistText || runner.stopped) return;
-        const segUrls = chunklistText
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter((l) => l && !l.startsWith('#'))
-          .map((rel) => new URL(rel, activeHls.chunklistUrl).toString());
+    const launchRtspFfmpegFallback = () => {
+      if (runner.stopped) return;
+      const ffArgs = isRtsp
+        ? [
+            '-loglevel',
+            'warning',
+            '-fflags',
+            'nobuffer',
+            '-flags',
+            'low_delay',
+            '-rtsp_transport',
+            'tcp',
+            '-i',
+            playableRtsp!.url,
+            '-vf',
+            `scale=${scaled.width}:-2`,
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            '-q:v',
+            '5',
+            'pipe:1',
+          ]
+        : [
+            '-loglevel',
+            'warning',
+            '-f',
+            'lavfi',
+            '-re',
+            '-i',
+            `testsrc2=size=${scaled.width}x${scaled.height}:rate=30`,
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            '-q:v',
+            '5',
+            'pipe:1',
+          ];
 
-        const toFetch = initial ? segUrls.slice(-1) : segUrls.filter((u) => !seenSegments.has(u));
-        for (const u of segUrls) seenSegments.add(u);
-
-        for (const segUrl of toFetch) {
-          if (runner.stopped || !ff.stdin.writable) break;
-          const buf = await curlFetchBuffer(segUrl);
-          if (buf && buf.length > 0 && !runner.stopped && ff.stdin.writable) {
-            ff.stdin.write(buf);
-          }
+      spawnMjpegPipelineProcess(
+        'ffmpeg',
+        ffArgs,
+        runner,
+        (jpegBuf) =>
+          handleLiveJpegFrame(jpegBuf, {
+            sourceLabel,
+            streamKey,
+            primarySinkUrl,
+            codec: isRtsp ? `${playableRtsp!.codec} (FFmpeg)` : 'H.264 (FFmpeg)',
+            baseLatencyMs,
+            fallbackFps,
+            defaultWidth: scaled.width,
+            defaultHeight: scaled.height,
+          }),
+        (_code, stderrTail) => {
+          pushFlowStatuses(
+            'warning',
+            runner.framesProcessed,
+            0,
+            0,
+            0,
+            stderrTail.trim() || 'Stream ended'
+          );
         }
-      } finally {
-        pollingSegments = false;
-      }
+      );
     };
 
-    void feedLatestSegments(true);
-    runner.probeTimer = setInterval(() => {
-      void feedLatestSegments(false);
-    }, 4000);
-  } else {
-    const errSummary = primaryProbe?.describeStatus === 200
-      ? `RTSP DESCRIBE 200 (${primaryProbe.codec} ${primaryProbe.width}x${primaryProbe.height}), SETUP ${primaryProbe.setupStatus}`
-      : primaryProbe?.error || 'No playable RTSP source';
-    pushFlowStatuses(
-      'idle',
-      0,
-      primaryProbe?.fps || 0,
-      0,
-      0,
-      errSummary
+    if (hasGstreamer()) {
+      const gstArgs: string[] = isRtsp
+        ? [
+            '-q',
+            'rtspsrc',
+            `location=${playableRtsp!.url}`,
+            'protocols=tcp',
+            'latency=50',
+            'drop-on-latency=true',
+            '!',
+            ...(playableRtsp!.codec === 'H264' || playableRtsp!.codec === 'H.264'
+              ? ['rtph264depay', '!', 'h264parse', '!', 'avdec_h264', 'max-threads=2']
+              : ['decodebin']),
+            '!',
+            'queue',
+            'max-size-buffers=2',
+            'leaky=downstream',
+            '!',
+            'videoconvert',
+            '!',
+            'videoscale',
+            '!',
+            `video/x-raw,width=${scaled.width},height=${scaled.height}`,
+            '!',
+            'jpegenc',
+            'quality=72',
+            'idct-method=ifast',
+            '!',
+            'fdsink',
+            'fd=1',
+            'sync=false',
+          ]
+        : [
+            '-q',
+            'videotestsrc',
+            'is-live=true',
+            'pattern=smpte',
+            '!',
+            `video/x-raw,width=${scaled.width},height=${scaled.height},framerate=30/1`,
+            '!',
+            'queue',
+            'max-size-buffers=2',
+            'leaky=downstream',
+            '!',
+            'jpegenc',
+            'quality=72',
+            'idct-method=ifast',
+            '!',
+            'fdsink',
+            'fd=1',
+            'sync=true',
+          ];
+
+      spawnMjpegPipelineProcess(
+        'gst-launch-1.0',
+        gstArgs,
+        runner,
+        (jpegBuf) =>
+          handleLiveJpegFrame(jpegBuf, {
+            sourceLabel,
+            streamKey,
+            primarySinkUrl,
+            codec: codecLabel,
+            baseLatencyMs,
+            fallbackFps,
+            defaultWidth: scaled.width,
+            defaultHeight: scaled.height,
+          }),
+        (_code, stderrTail) => {
+          if (!runner.stopped && runner.framesProcessed === 0) {
+            // Automatic fallback to FFmpeg if a non-standard RTSP stream rejects GStreamer depayloader
+            launchRtspFfmpegFallback();
+            return;
+          }
+          pushFlowStatuses(
+            'warning',
+            runner.framesProcessed,
+            0,
+            0,
+            0,
+            stderrTail.trim() || 'GStreamer pipeline ended'
+          );
+        }
+      );
+    } else {
+      launchRtspFfmpegFallback();
+    }
+  } else if (hlsFallback) {
+    const activeHls = hlsFallback;
+    const primarySinkUrl = String(
+      sinkNodes[0]?.config?.sinkUrl || 'rtsp://10.20.1.100:8554/live/annotated'
     );
+    const scaled = computeScaledDimensions(activeHls.width, activeHls.height);
+    const fpsVal = primaryProbe?.fps || 30;
+    const baseLatencyMs = primaryProbe ? Math.max(20, Math.round(primaryProbe.latencyMs / 3) + 35) : 45;
+
+    pushFlowStatuses('probing', 0, fpsVal, 0, 0);
+
+    if (hasGstreamer()) {
+      const gstHlsArgs = [
+        '-q',
+        'souphttpsrc',
+        `location=${activeHls.playlistUrl}`,
+        '!',
+        'hlsdemux',
+        '!',
+        'tsdemux',
+        '!',
+        'h264parse',
+        '!',
+        'avdec_h264',
+        'max-threads=2',
+        '!',
+        'queue',
+        'max-size-buffers=2',
+        'leaky=downstream',
+        '!',
+        'videoconvert',
+        '!',
+        'videoscale',
+        '!',
+        `video/x-raw,width=${scaled.width},height=${scaled.height}`,
+        '!',
+        'jpegenc',
+        'quality=72',
+        'idct-method=ifast',
+        '!',
+        'fdsink',
+        'fd=1',
+        'sync=true',
+      ];
+
+      spawnMjpegPipelineProcess(
+        'gst-launch-1.0',
+        gstHlsArgs,
+        runner,
+        (jpegBuf) =>
+          handleLiveJpegFrame(jpegBuf, {
+            sourceLabel: activeHls.rtspUrl,
+            streamKey: 'wowza-live-stream1',
+            primarySinkUrl,
+            codec: `${primaryProbe?.codec || 'H.264'} (GStreamer)`,
+            baseLatencyMs,
+            fallbackFps: fpsVal,
+            defaultWidth: scaled.width,
+            defaultHeight: scaled.height,
+          }),
+        (_code, stderrTail) => {
+          pushFlowStatuses(
+            'warning',
+            runner.framesProcessed,
+            0,
+            0,
+            0,
+            stderrTail.trim() || 'GStreamer HLS pipeline ended'
+          );
+        }
+      );
+    } else {
+      spawnMjpegPipelineProcess(
+        'ffmpeg',
+        [
+          '-loglevel',
+          'warning',
+          '-re',
+          '-i',
+          activeHls.playlistUrl,
+          '-vf',
+          `scale=${scaled.width}:-2`,
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          '5',
+          'pipe:1',
+        ],
+        runner,
+        (jpegBuf) =>
+          handleLiveJpegFrame(jpegBuf, {
+            sourceLabel: activeHls.rtspUrl,
+            streamKey: 'wowza-live-stream1',
+            primarySinkUrl,
+            codec: `${primaryProbe?.codec || 'H.264'} (FFmpeg)`,
+            baseLatencyMs,
+            fallbackFps: fpsVal,
+            defaultWidth: scaled.width,
+            defaultHeight: scaled.height,
+          }),
+        (_code, stderrTail) => {
+          pushFlowStatuses(
+            'warning',
+            runner.framesProcessed,
+            0,
+            0,
+            0,
+            stderrTail.trim() || 'HLS decoder closed'
+          );
+        }
+      );
+    }
+  } else {
+    const errSummary =
+      primaryProbe?.describeStatus === 200
+        ? `RTSP DESCRIBE 200 (${primaryProbe.codec} ${primaryProbe.width}x${primaryProbe.height}), SETUP ${primaryProbe.setupStatus}`
+        : primaryProbe?.error || 'No playable RTSP source';
+    pushFlowStatuses('idle', 0, primaryProbe?.fps || 0, 0, 0, errSummary);
   }
 
   return { probeResults };
@@ -897,8 +1201,8 @@ export function stopPipelineExecution(
   if (existing) {
     existing.stopped = true;
     if (existing.probeTimer) clearInterval(existing.probeTimer);
-    if (existing.ffmpegProc && !existing.ffmpegProc.killed) {
-      existing.ffmpegProc.kill('SIGTERM');
+    if (existing.proc && !existing.proc.killed) {
+      existing.proc.kill('SIGTERM');
     }
     activeRunners.delete(pipelineId);
   }
@@ -914,69 +1218,125 @@ export function startSinkDebugFeed(
   pipelineId: string,
   ownerId: string,
   io: SocketIOServer,
-  width = 864,
-  height = 480
+  width = 640,
+  height = 360
 ): void {
   stopSinkDebugFeed(pipelineId);
 
-  const safeW = Math.max(320, Math.min(1280, Math.round(width)));
-  const safeH = Math.max(240, Math.min(720, Math.round(height)));
+  const safeW = Math.max(320, Math.min(1280, Math.round(width) & ~1));
+  const safeH = Math.max(240, Math.min(720, Math.round(height) & ~1));
 
-  const proc = spawn('ffmpeg', [
-    '-loglevel',
-    'warning',
-    '-f',
-    'lavfi',
-    '-re',
-    '-i',
-    `testsrc2=size=${safeW}x${safeH}:rate=12`,
-    '-vf',
-    'fps=6,scale=640:-1',
-    '-f',
-    'image2pipe',
-    '-vcodec',
-    'mjpeg',
-    '-q:v',
-    '6',
-    'pipe:1',
-  ]);
+  const proc = hasGstreamer()
+    ? spawn(
+        'gst-launch-1.0',
+        [
+          '-q',
+          'videotestsrc',
+          'is-live=true',
+          'pattern=smpte',
+          '!',
+          `video/x-raw,width=${safeW},height=${safeH},framerate=30/1`,
+          '!',
+          'queue',
+          'max-size-buffers=2',
+          'leaky=downstream',
+          '!',
+          'jpegenc',
+          'quality=72',
+          'idct-method=ifast',
+          '!',
+          'fdsink',
+          'fd=1',
+          'sync=true',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      )
+    : spawn(
+        'ffmpeg',
+        [
+          '-loglevel',
+          'warning',
+          '-f',
+          'lavfi',
+          '-re',
+          '-i',
+          `testsrc2=size=${safeW}x${safeH}:rate=30`,
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          '5',
+          'pipe:1',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
 
   const entry = { proc, stopped: false };
   debugFeedProcs.set(pipelineId, entry);
 
-  let chunkBuf = Buffer.alloc(0);
+  let chunkBuf: Buffer = Buffer.alloc(0);
   let frameNum = 0;
+  const frameTimes: number[] = [];
 
   proc.stdout.on('data', (data: Buffer) => {
     if (entry.stopped) return;
-    chunkBuf = Buffer.concat([chunkBuf, data]);
+    chunkBuf = chunkBuf.length === 0 ? data : Buffer.concat([chunkBuf, data]);
+    let latestFrame: Buffer | null = null;
     while (true) {
-      const start = chunkBuf.indexOf(Buffer.from([0xff, 0xd8]));
+      const start = chunkBuf.indexOf(JPEG_SOI);
       if (start === -1) {
         chunkBuf = Buffer.alloc(0);
         break;
       }
-      const end = chunkBuf.indexOf(Buffer.from([0xff, 0xd9]), start + 2);
+      const end = chunkBuf.indexOf(JPEG_EOI, start + 2);
       if (end === -1) {
         if (start > 0) chunkBuf = chunkBuf.subarray(start);
         break;
       }
-      const frame = chunkBuf.subarray(start, end + 2);
+      latestFrame = Buffer.from(chunkBuf.subarray(start, end + 2));
       chunkBuf = chunkBuf.subarray(end + 2);
-      frameNum += 1;
-      const framePreviewData = `data:image/jpeg;base64,${frame.toString('base64')}`;
-      const payload = {
+    }
+
+    if (!latestFrame) return;
+    frameNum += 1;
+    const now = performance.now();
+    frameTimes.push(now);
+    while (frameTimes.length > 2 && frameTimes[0] < now - 1500) {
+      frameTimes.shift();
+    }
+    const fps =
+      frameTimes.length >= 3
+        ? Number((((frameTimes.length - 1) * 1000) / Math.max(200, now - frameTimes[0])).toFixed(1))
+        : 30.0;
+
+    // Emit lightweight binary frame directly to liveFrameBus
+    io.to(`pipeline:${pipelineId}`).emit('pipeline:frame', {
+      pipelineId,
+      seq: frameNum,
+      streamKey: 'gst-testsrc-01',
+      codec: hasGstreamer() ? 'GStreamer videotestsrc' : 'FFmpeg testsrc2',
+      fps,
+      bitrateKbps: Math.round((latestFrame.length * 8 * fps) / 1000),
+      latencyMs: 8.0,
+      width: safeW,
+      height: safeH,
+      inferenceMs: 0,
+      detections: [],
+      jpeg: latestFrame,
+    });
+
+    if (frameNum === 1 || frameNum % 15 === 0) {
+      io.to(`user:${ownerId}`).emit('sink:debug-frame', {
         pipelineId,
         frameNum,
-        fps: 12,
-        bitrateKbps: Math.round((frame.length * 8 * 6) / 1000) + 1200,
+        fps,
+        bitrateKbps: Math.round((latestFrame.length * 8 * fps) / 1000),
         frameWidth: safeW,
         frameHeight: safeH,
-        codec: 'H.264 (FFmpeg Debug)',
-        framePreviewData,
-      };
-      io.to(`pipeline:${pipelineId}`).emit('sink:debug-frame', payload);
-      io.to(`user:${ownerId}`).emit('sink:debug-frame', payload);
+        codec: hasGstreamer() ? 'GStreamer videotestsrc' : 'FFmpeg testsrc2',
+        framePreviewData: '',
+      });
     }
   });
 

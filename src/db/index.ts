@@ -122,6 +122,27 @@ export async function ensureSchema(): Promise<void> {
       ingested_at timestamptz DEFAULT now() NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS gstremer_studio.yolo_models (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+      owner_id uuid REFERENCES gstremer_studio.users(id) ON DELETE CASCADE,
+      name text NOT NULL,
+      file_name text NOT NULL,
+      storage_path text NOT NULL,
+      is_default boolean DEFAULT false NOT NULL,
+      architecture text NOT NULL,
+      input_name text NOT NULL,
+      input_shape jsonb DEFAULT '[]'::jsonb NOT NULL,
+      input_width integer DEFAULT 640 NOT NULL,
+      input_height integer DEFAULT 640 NOT NULL,
+      output_name text NOT NULL,
+      output_shape jsonb DEFAULT '[]'::jsonb NOT NULL,
+      output_layout text NOT NULL,
+      num_classes integer DEFAULT 80 NOT NULL,
+      class_names jsonb DEFAULT '[]'::jsonb NOT NULL,
+      file_size_bytes integer DEFAULT 0 NOT NULL,
+      created_at timestamptz DEFAULT now() NOT NULL
+    );
+
     UPDATE gstremer_studio.pipeline_nodes
     SET
       title = 'RTSP Source stream',
