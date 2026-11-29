@@ -3,7 +3,7 @@ import React from 'react';
 export function StudioLogoEmblem({ className = 'w-8 h-8' }: { className?: string }) {
   return (
     <img
-      src="/assets/aistudio/image_22759d50.png"
+      src="/gstreamer-logo.png"
       alt="GStreamer"
       draggable={false}
       className={`object-contain brightness-0 invert select-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.22)] ${className}`}
